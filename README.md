@@ -438,3 +438,22 @@ nftables table loaded for already-running VMs; disabling it prevents loading at 
     before removing the `backup-*` and `restored-*` snapshot groups, then verify the template).
   - `./tests/validate-folders` — tests offline local-folder isolation, quota accounting, refusals
     and cleanup using synthetic data.
+
+## Related projects and alternatives
+
+Agentbox is a thin, opinionated host wrapper for **long-lived per-project dev VMs** accessed over
+SSH/remote editors and offline local-folder jobs. Depending on your workflow, consider:
+
+- **[microsandbox](https://github.com/superradcompany/microsandbox)** — the `libkrun`/KVM microVM
+  runtime Agentbox builds on. Use it directly if you want OCI-based microVMs, SDKs or MCP tools
+  without Agentbox's host guard, SSH gate and lifecycle policies.
+- **[Firecracker](https://firecracker-microvm.github.io/)** — AWS's lightweight KVM microVM VMM,
+  widely used as the low-level building block for multi-tenant sandbox platforms.
+- **[Celesto](https://github.com/CelestoAI/celesto)** — Firecracker-based microVM sandbox manager
+  with HTTP API/keys, Python/TypeScript SDKs, snapshots and GitHub Actions runner support; well
+  suited for ephemeral, API-driven sandboxes and CI workloads.
+- **[E2B](https://github.com/e2b-dev/e2b)** — open-source Firecracker sandbox runtime and hosted
+  cloud built for programmatic, ephemeral AI code execution.
+- **[Incus](https://linuxcontainers.org/incus/) / [libvirt](https://libvirt.org/)** — full VM and
+  system-container managers if you prefer standard `systemd` guests, unattended OS upgrades and
+  traditional VM tooling over lightweight microVMs.
