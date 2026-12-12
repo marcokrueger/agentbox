@@ -1,0 +1,5 @@
+# Deny all ingress and egress. Reset denied TCP connections instead of
+# accepting the handshake locally to serve the guest an HTTP 403.
+policy: none
+http:
+  deny_response: false

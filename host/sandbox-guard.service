@@ -1,0 +1,16 @@
+[Unit]
+Description=sandbox_guard (nftables egress fence for host user "sandbox")
+DefaultDependencies=no
+Before=network-pre.target systemd-user-sessions.service
+Wants=network-pre.target
+
+[Service]
+Type=oneshot
+# Deliberately retain kernel rules on stop to protect already running VMs.
+# New starts require both an active service and the live table.
+RemainAfterExit=yes
+ExecStart=/usr/sbin/nft -f /etc/agent-sandbox/sandbox-guard.nft
+ExecReload=/usr/sbin/nft -f /etc/agent-sandbox/sandbox-guard.nft
+
+[Install]
+WantedBy=multi-user.target

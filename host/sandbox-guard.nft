@@ -1,0 +1,41 @@
+#!/usr/sbin/nft -f
+# sandbox_guard: kernel-enforced outer fence for everything the host user "sandbox" sends.
+# microsandbox's own network policy runs inside the msb/VMM process (userspace). This table
+# is a second, independent layer: even if a guest escaped into the VMM process (running as
+# uid "sandbox"), it still cannot reach the LAN, host services, Docker, or the tailnet.
+# Only packets created by uid "sandbox" are matched. No other table is touched.
+table inet sandbox_guard
+delete table inet sandbox_guard
+
+table inet sandbox_guard {
+	set blocked4 {
+		type ipv4_addr
+		flags interval
+		elements = {
+			0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16,
+			172.16.0.0/12, 192.0.0.0/24, 192.0.2.0/24, 192.168.0.0/16, 198.18.0.0/15,
+			198.51.100.0/24, 203.0.113.0/24, 224.0.0.0/4, 240.0.0.0/4
+		}
+	}
+
+	chain output {
+		# priority 0 runs after Docker's nat OUTPUT DNAT (-100): rewritten targets are private too.
+		# POSITIVE match on uid "sandbox" only. Packets without an owning socket (TIME_WAIT ACKs,
+		# kernel RSTs, ICMP errors) never match and are never touched.
+		type filter hook output priority 0; policy accept;
+		meta skuid "sandbox" jump sandbox_egress
+	}
+
+	chain sandbox_egress {
+		# Compatibility for existing VMs. install-guard-rules.sh removes both
+		# exceptions in public DNS mode. Private targets remain blocked.
+		ip daddr 127.0.0.53 udp dport 53 accept
+		ip daddr 127.0.0.53 tcp dport 53 accept
+
+		# Unix sockets are not affected by this (not IP). Everything private/local: log + drop.
+		ip daddr @blocked4 limit rate 10/minute log prefix "sandbox_guard v4 drop: " level info
+		ip daddr @blocked4 counter drop
+		# Drop all IPv6 from this user (::1, ULA, link-local, tailnet).
+		meta nfproto ipv6 counter drop
+	}
+}

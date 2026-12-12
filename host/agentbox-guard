@@ -1,0 +1,32 @@
+#!/bin/sh
+# Root-owned, no arguments. The only root operation permitted to sandbox.
+set -eu
+[ "$#" -eq 0 ] || exit 1
+/usr/bin/systemctl is-active -q sandbox-guard.service || {
+    echo 'agentbox: sandbox-guard.service is inactive' >&2
+    exit 1
+}
+# A table flush can leave the table and sets present with empty chains.
+# Require the output hook, UID jump and both drop rules. Ignore packet counts.
+uid=$(/usr/bin/id -u sandbox)
+rules=$(/usr/sbin/nft -s list table inet sandbox_guard)
+# Private DNS names must stay inaccessible after a strict ruleset is installed.
+if [ -f /etc/agent-sandbox/public-dns ]; then
+    case "$rules" in
+        *"127.0.0.53 "*"dport 53 accept"*)
+            echo 'agentbox: reload sandbox-guard with the public DNS policy' >&2
+            exit 1 ;;
+    esac
+fi
+for net in 0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 \
+           172.16.0.0/12 192.0.0.0/24 192.0.2.0/24 192.168.0.0/16 198.18.0.0/15 \
+           198.51.100.0/24 203.0.113.0/24 224.0.0.0/4 240.0.0.0/4; do
+    case "$rules" in
+        *[[:space:]]"$net"[[:space:],]*) ;;
+        *) echo "agentbox: missing blocked range $net" >&2; exit 1 ;;
+    esac
+done
+case "$rules" in
+    *"hook output"*"meta skuid $uid jump sandbox_egress"*"ip daddr @blocked4 counter drop"*"meta nfproto ipv6 counter drop"*) ;;
+    *) echo 'agentbox: live sandbox_guard rules missing' >&2; exit 1 ;;
+esac

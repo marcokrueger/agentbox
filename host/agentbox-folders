@@ -1,0 +1,285 @@
+#!/usr/bin/python3 -I
+"""Local job policy. Runs as sandbox, except for read-only JSON classification."""
+from contextlib import contextmanager
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import subprocess
+import sys
+
+MSB = "/home/sandbox/.microsandbox/bin/msb"
+DATA = Path("/data")
+LABEL = "agentbox-local"
+LIMIT = 4096  # MiB, total logical output bytes across starts
+DENY = {"default_egress": "deny", "default_ingress": "deny", "rules": []}
+
+
+def require(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+def msb(*args, capture=False):
+    if args[0] in ("start", "exec"):
+        subprocess.run(["sudo", "-n", "/usr/local/lib/agentbox-guard"], check=True)
+    result = subprocess.run([MSB, *args], text=True,
+                            stdout=subprocess.PIPE if capture else None)
+    if result.returncode:
+        # A PTY can merge guest stderr into captured stdout. Show the diagnostic
+        # instead of dumping the entire embedded program or an inspect record.
+        if args[0] == "exec" and result.stdout:
+            print(result.stdout.strip(), file=sys.stderr)
+        raise ValueError(f"msb {args[0]} failed (exit {result.returncode})")
+    return result.stdout
+
+
+def inspect(name):
+    record = json.loads(msb("inspect", name, "--format", "json", capture=True))
+    require(record["name"] == name, "sandbox identity mismatch")
+    return record
+
+
+def kind(record):
+    # A missing label must never turn a mounted VM into an ordinary project.
+    require(isinstance(record["config"], dict), "missing sandbox configuration")
+    for config in (record["config"], record["active_config"]):
+        if config is None:
+            continue
+        require(isinstance(config["labels"], dict) and isinstance(config["mounts"], list),
+                "invalid sandbox configuration")
+        if LABEL in config["labels"] or config["mounts"]:
+            return "local"
+    return "project"
+
+
+def paths(source, target):
+    base = DATA / "jobs"
+    job = Path(source).parent
+    require(job.parent == base and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]*", job.name)
+            and source == str(job / "input") and target == str(job / "output"),
+            f"use {base}/JOB/input and {base}/JOB/output from the same job")
+    return job / "input", job / "output"
+
+
+def check_directory(entry, path, device):
+    require(stat.S_ISDIR(entry.st_mode) and entry.st_dev == device
+            and entry.st_uid in (0, os.getuid()) and not entry.st_mode & 0o027
+            and (not entry.st_mode & 0o050 or entry.st_gid in (0, os.getgid())),
+            f"unsafe directory owner, mode, device or link: {path}")
+
+
+def tree_size(root):
+    def fail(error):
+        raise error
+
+    total = 0
+    root_dev = root.lstat().st_dev
+    for path, dirs, files, fd in os.fwalk(root, onerror=fail, follow_symlinks=False):
+        check_directory(os.fstat(fd), path, root_dev)
+        for name in dirs + files:
+            entry = os.stat(name, dir_fd=fd, follow_symlinks=False)
+            require(entry.st_dev == root_dev, f"unexpected device under {root}")
+            if stat.S_ISDIR(entry.st_mode):
+                check_directory(entry, Path(path) / name, root_dev)
+                continue
+            require(stat.S_ISREG(entry.st_mode) and entry.st_nlink == 1,
+                    f"{root} may contain only directories and single-link regular files")
+            require(os.access(name, os.R_OK, dir_fd=fd), f"unreadable file under {root}")
+            total += entry.st_size
+    return total
+
+
+def validate(source, target, *, empty=False, scan=True):
+    src, dst = paths(source, target)
+    require(DATA.is_mount() and not DATA.is_symlink(), f"{DATA} must be mounted")
+    # Reject bind mounts too, even on the same filesystem.
+    for line in Path("/proc/self/mountinfo").read_text().splitlines():
+        mount = Path(line.split()[4])
+        require(mount != DATA / "jobs" and not mount.is_relative_to(src.parent), "nested mount under jobs")
+    device = DATA.stat().st_dev
+    for folder in (DATA / "jobs", src.parent, src, dst):
+        check_directory(folder.lstat(), folder, device)
+    require(os.access(dst, os.W_OK | os.X_OK), f"sandbox cannot write {dst}")
+    if empty:
+        require(not any(dst.iterdir()), f"output must be empty: {dst}")
+    if scan:
+        tree_size(src)
+        size = tree_size(dst)
+    else:
+        size = 0
+    # Inode numbers can be reused after deletion. Include birth time and filesystem ID.
+    fsid = subprocess.check_output(["stat", "-f", "-c", "%i", DATA])
+    identity = subprocess.check_output(["stat", "-c", "%n %i %w", src, dst])
+    require(b" -\n" not in identity, "filesystem must report directory birth times")
+    return hashlib.sha256(fsid + identity).hexdigest(), LIMIT - (size + 1048575) // 1048576
+
+
+def offline(config):
+    network = config["network"]
+    require(network["policy"] == DENY and network["ports"] == [] and not config.get("vsock"),
+            "expected deny-all networking, no published ports or host services")
+    require(network["http"]["deny_response"] is False,
+            "expected TCP rejection with the HTTP denial responder disabled")
+
+
+def bindings(config):
+    offline(config)
+    mounts = config["mounts"]
+    by_guest = {m["guest"]: m for m in mounts}
+    require(len(mounts) == 2, "expected exactly two job mounts")
+    src, dst = by_guest["/mnt/input"], by_guest["/mnt/output"]
+    paths(src["host"], dst["host"])
+    owner = src["options"]["override_uid"], src["options"]["override_gid"]
+    require(all(isinstance(n, int) and n > 0 for n in owner), "invalid guest owner")
+    for mount in (src, dst):
+        options = mount["options"]
+        require(mount["type"] == "Bind" and mount["follow_root_symlinks"] is False
+                and mount["stat_virtualization"] == "strict" and mount["host_permissions"] == "private"
+                and options["readonly"] is (mount is src)
+                and all(options[k] is True for k in ("noexec", "nodev", "nosuid"))
+                and (options["override_uid"], options["override_gid"]) == owner,
+                "unexpected job mount policy")
+    require(0 < dst["quota_mib"] <= LIMIT, "missing or excessive output quota")
+    return src["host"], dst["host"], dst["quota_mib"], config["labels"][LABEL], owner
+
+
+def volume(path, mode, owner):
+    uid, gid = owner
+    return f"{path}:/mnt/{Path(path).name}:{mode},noexec,nodev,nosuid,uid={uid},gid={gid}"
+
+
+def check_running(record):
+    require(record["status"] == "Running", "start the local job with agentbox start first")
+    saved = bindings(record["config"])
+    require(bindings(record["active_config"]) == saved, "live job differs from saved policy")
+    return saved
+
+
+def users_of(identity):
+    return msb("ls", "--quiet", "--label", f"{LABEL}={identity}", capture=True).split()
+
+
+@contextmanager
+def stop_on_failure(name):
+    # A failed start may still have launched the VM. Preserve the original
+    # error even if cleanup fails or the VM was already stopped.
+    try:
+        yield
+    except BaseException:
+        try:
+            msb("stop", name)
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            print(f"agentbox-folders: could not confirm stop of {name}: {error}", file=sys.stderr)
+        raise
+
+
+def start(name):
+    record = inspect(name)
+    require(record["status"] == "Stopped", "expected a stopped local job")
+    src, dst, quota, expected, owner = bindings(record["config"])
+    identity, remaining = validate(src, dst)
+    require(identity == expected, "job directories changed since creation")
+    require(users_of(identity) == [name], "expected exclusive access to job folders")
+    require(remaining > 0, "less than 1 MiB output space left; collect results first")
+    # msb charges only growth since boot. Account for retained results on restart.
+    if quota != remaining:
+        msb("modify", name, "--volume", volume(dst, f"rw,quota={remaining}M", owner))
+        require(bindings(inspect(name)["config"]) == (src, dst, remaining, identity, owner),
+                "output quota change was not saved")
+    with stop_on_failure(name):
+        msb("start", name)
+        require(check_running(inspect(name)) == (src, dst, remaining, identity, owner),
+                "unexpected live bindings")
+        msb("exec", name, "--no-stdin", "--", "runuser", "-u", "agent", "--", "bash", "-ec", """
+            fail() { echo "Job mount check failed: $*" >&2; exit 1; }
+            test "$(id -u):$(id -g)" = "$1" || fail "guest agent identity changed"
+            for dir in /mnt/input /mnt/output; do
+                mountpoint -q "$dir" || fail "$dir is not mounted"
+                test -r "$dir" && test -x "$dir" || fail "cannot read $dir"
+            done
+            test ! -w /mnt/input || fail "input is writable"
+            test -w /mnt/output || fail "output is not writable"
+        """, "bash", f"{owner[0]}:{owner[1]}")
+
+
+def probe(name):
+    result = msb("exec", name, "--no-stdin", "--", "runuser", "-u", "agent", "--", "env",
+        "RES_OPTIONS=attempts:1 timeout:2", "python3", "-I", "-c", """
+import os, socket, sys
+try:
+    socket.getaddrinfo("example.com", 443)
+except socket.gaierror:
+    pass
+else:
+    sys.exit("offline preflight failed: external DNS resolved")
+for address in [("1.1.1.1", 443), ("192.168.1.1", 80)]:
+    try:
+        socket.create_connection(address, timeout=2).close()
+    except OSError:
+        continue
+    sys.exit(f"offline preflight failed: connected to {address[0]}:{address[1]}")
+print(os.getuid(), os.getgid())
+""", capture=True)
+    uid, gid = map(int, result.split())
+    require(uid > 0 and gid > 0, "expected unprivileged guest agent")
+    return uid, gid
+
+
+def attach(name, source, target):
+    # First boot has no shares. Stop it even if the network probe fails.
+    record = inspect(name)
+    require(record["status"] == "Running", "expected running first boot")
+    with stop_on_failure(name):
+        identity, _ = validate(source, target, empty=True)
+        for config in (record["config"], record["active_config"]):
+            offline(config)
+            require(not config["mounts"] and config["labels"][LABEL] == identity,
+                    "unexpected first boot mounts or changed job directories")
+        owner = probe(name)
+    msb("stop", name)
+    msb("modify", name, "--volume", volume(source, "ro", owner),
+        "--volume", volume(target, f"rw,quota={LIMIT}M", owner))
+    start(name)
+
+
+def main(action, *args):
+    os.environ.update(MSB_BACKEND="local", TZ="UTC", LC_ALL="C")
+    if action == "kind":
+        print(kind(json.load(sys.stdin)))
+    elif action == "project-state":
+        record = json.load(sys.stdin)
+        require(record["name"] == args[0] and kind(record) == "project",
+                "expected an online project with the exact name")
+        print(record["status"])
+    elif action == "prepare":
+        identity, _ = validate(*args, empty=True)
+        require(not users_of(identity), "these job folders already belong to a sandbox")
+        print(f"{LABEL}={identity}")
+    elif action == "attach":
+        attach(*args)
+    elif action == "start":
+        start(*args)
+    elif action == "check":
+        src, dst, _, expected, _ = check_running(inspect(*args))
+        require(validate(src, dst, scan=False)[0] == expected, "job directories changed")
+    elif action == "info":
+        record = inspect(*args)
+        src, dst, _, _, _ = bindings(record["config"])
+        if record["status"] == "Running":
+            check_running(record)
+        print(f"State: {record['status']}\nLocal job (offline, manual start, laptop SSH disabled)\n"
+              f"  {src} -> /mnt/input (read-only)\n"
+              f"  {dst} -> /mnt/output (read/write, {LIMIT} MiB limit)\n"
+              f"Run locally as agent: agentbox run {args[0]} [command ...]")
+    else:
+        raise ValueError("unknown folder action")
+
+
+if __name__ == "__main__":
+    try:
+        main(*sys.argv[1:])
+    except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError) as error:
+        sys.exit(f"agentbox-folders: {error}")

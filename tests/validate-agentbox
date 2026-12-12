@@ -1,0 +1,47 @@
+#!/bin/bash
+set -euo pipefail
+umask 077
+box="$(dirname "$0")/../bin/agentbox"
+name=check-$(date +%s)
+sudo -n /usr/local/lib/agentbox-guard
+echo "Testing $name. Keeping it for inspection."
+"$box" new "$name" --repo https://github.com/octocat/Hello-World --autostart no </dev/null
+guest() { "$box" root "$1" runuser -u agent -- bash -lc "$2"; }
+check='cd ~/Hello-World && git rev-parse --verify HEAD && test -f README && claude --version && codex --version && agy --version'
+guest "$name" "$check"
+"$box" root "$name" bash -ec '
+  for tool in /usr/local/bin/{claude,codex,agy}; do
+    test ! -L "$tool"
+    test "$(stat -c %u:%a "$tool")" = 0:755
+    rc=0
+    "$tool" --version || rc=$?
+    test "$rc" = 126
+    runuser -u agent -- "$tool" --version
+  done
+'
+test "$(sudo -n -u sandbox awk -v n="$name" '$0==n {count++} END {print count+0}' /data/agent-sandbox/msb/autostart)" = 0
+marker=$(cat /proc/sys/kernel/random/uuid)
+guest "$name" "echo '$marker' > ~/persistence-check"
+"$box" stop "$name"
+"$box" start "$name"
+verify="grep -Fxq '$marker' ~/persistence-check && $check"
+guest "$name" "$verify"
+echo "PASS fresh clone and restart. Try $name.sbx in Orca."
+if [[ ${1:-} == --restore ]]; then
+  dir=$(mktemp -d "$HOME/agentbox-test.XXXXXXXX")
+  echo "Backup directory: $dir"
+  "$box" backup "$name" "$dir"
+  (cd "$dir" && sha256sum -c ./*.sha256)
+  "$box" stop "$name"
+  msb() { sudo -u sandbox -H env MSB_BACKEND=local /home/sandbox/.microsandbox/bin/msb "$@"; }
+  stage=$(sudo -u sandbox mktemp /home/sandbox/.microsandbox/restore.XXXXXXXX)
+  trap 'sudo -u sandbox rm -f -- "$stage"' EXIT
+  sudo -u sandbox tee "$stage" < "$dir"/*.msb >/dev/null
+  copy=restored-$name
+  msb snapshot import "$copy" --set-head --file "$stage"
+  sudo -n /usr/local/lib/agentbox-guard
+  msb create --from-snapshot "$copy" --name "$copy" --cpus 4 --memory 4G --shell /bin/bash --workdir /home/agent
+  guest "$copy" "$verify"
+  msb stop "$copy"
+  echo "PASS restore. Both $copy and $name are stopped. Start only one at a time."
+fi

@@ -1,0 +1,368 @@
+#!/bin/bash
+# agentbox - per-project microsandbox VMs for coding agents.
+# See README.md in this checkout.
+# Runs as the operator user. Every microsandbox call runs as host user "sandbox".
+set -euo pipefail
+
+BASE=$(cd "$(dirname "$0")/.." && pwd)
+FOLDERS=/usr/local/lib/agentbox-folders
+GUARD=/usr/local/lib/agentbox-guard
+OFFLINE_CONFIG=/etc/agent-sandbox/agentbox-offline.yaml
+TEMPLATE=tmpl-ubuntu-dev            # original v1 group, before the first versioned build
+CURRENT=/data/agent-sandbox/templates/current
+GUEST=$BASE/guest
+DNS=/etc/agent-sandbox/public-dns
+AUTOSTART=/data/agent-sandbox/msb/autostart       # on the encrypted volume
+# https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/githubs-ssh-key-fingerprints
+GITHUB_HOST_KEY="github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl"
+SSH_HOST=${AGENTBOX_SSH_HOST:-$(hostname -s)}  # how clients reach the host (override with AGENTBOX_SSH_HOST)
+
+guard() { sudo -n "$GUARD" || { log "guard check failed (see host/setup-folders.sh)"; return 1; }; }
+msb() {
+  case $1 in create|start|exec|cp) guard || return 1;; esac
+  sudo -n -u sandbox -H env MSB_BACKEND=local /home/sandbox/.microsandbox/bin/msb "$@"
+}
+asb()  { sudo -n -u sandbox -H "$@"; }                       # run a host command as "sandbox"
+as_agent() { local n=$1; shift; msb exec "$n" -- runuser -u agent -- "$@"; }
+die()  { echo "agentbox: ERROR: $*" >&2; exit 1; }
+log()  { echo "agentbox: $*" >&2; }
+
+usage() {
+  cat <<'U'
+Usage:
+  agentbox new NAME --repo URL [--cpus N] [--ram GiB] [--disk GiB] [--autostart yes|no] [--no-clone]
+  agentbox new NAME --input /data/jobs/JOB/input --output /data/jobs/JOB/output [--offline] [--no-clone]
+  agentbox run NAME [cmd...]     run locally as the guest user agent
+  agentbox secure-path NAME     replace legacy agent CLI links with root-safe wrappers
+  agentbox install-antigravity NAME   add agy to a running online project
+  agentbox clone NAME URL        (re)try cloning the repo as agent; deploy-key flow for private repos
+  agentbox list
+  agentbox info NAME             laptop SSH config, Orca and agent-login instructions
+  agentbox start|stop NAME
+  agentbox autostart NAME on|off start NAME when the host unlocks /data
+  agentbox root NAME [cmd...]    admin: root inside the sandbox (host-only)
+  agentbox backup NAME DIR       snapshot + export to DIR/NAME-<date>.msb (contains agent logins!)
+  agentbox delete NAME           asks you to type the name
+Defaults: up to 4 vCPU, 4 GiB RAM, 60 GiB disk (RAM/disk are only used as needed), autostart asked.
+U
+}
+
+valid_name() { [[ $1 =~ ^[a-z][a-z0-9-]{0,28}[a-z0-9]$ ]] || die "NAME: 2-30 chars, a-z 0-9 '-', start with a letter"; [[ $1 == tmpl-* ]] && die "names starting with tmpl- are reserved"; return 0; }
+exists()     { msb inspect "$1" >/dev/null 2>&1; }
+need()       { valid_name "$1"; exists "$1" || die "no sandbox named $1"; }
+
+# SSH and boot can start VMs independently of this CLI. Refuse local jobs
+# until the matching host-side entry points have been installed.
+folder_policy() {
+  guard
+  asb cmp -s - "$GUARD" < "$BASE/host/agentbox-guard" &&
+    asb cmp -s - "$FOLDERS" < "$BASE/host/agentbox-folders" &&
+    asb cmp -s - "$OFFLINE_CONFIG" < "$BASE/host/agentbox-offline.yaml" &&
+    asb cmp -s - /usr/local/bin/msb-ssh-gate < "$BASE/host/msb-ssh-gate" &&
+    asb cmp -s - /home/sandbox/.local/bin/agentbox-autostart < "$BASE/sandbox-user/agentbox-autostart" ||
+    die "install local folder protections with sudo bash host/setup-folders.sh"
+  asb "$FOLDERS" "$@"
+}
+
+job_kind() {
+  msb inspect "$1" --format json | python3 -I "$BASE/host/agentbox-folders" kind
+}
+
+project_only() {
+  local kind
+  kind=$(job_kind "$1") || die "cannot verify sandbox policy"
+  [[ $kind == project ]] || die "$2 is unavailable for a local job or unverified sandbox"
+}
+
+repo_dir() {
+  local url=${1%/} path dir
+  [[ $url =~ ^[A-Za-z0-9@:/._~+-]+$ ]] || die "repo URL contains unexpected characters"
+  if [[ $url =~ ^(https://|ssh://git@)[A-Za-z0-9.-]+(:[0-9]+)?/([^@]+)$ ]]; then
+    path=${BASH_REMATCH[3]}
+  elif [[ $url =~ ^git@[A-Za-z0-9.-]+:([^@]+)$ ]]; then
+    path=${BASH_REMATCH[1]}
+  else
+    die "expected https://host/repo, ssh://git@host/repo or git@host:repo without credentials"
+  fi
+  dir=${path##*/}
+  dir=${dir%.git}
+  [[ -n $dir && $dir != . && $dir != .. && /$path/ != */./* && /$path/ != */../* ]] ||
+    die "invalid project directory"
+  printf '%s\n' "$dir"
+}
+
+autostart_set() {  # NAME on|off
+  asb python3 -I - "$AUTOSTART" "$1" "$2" < "$BASE/bin/update-autostart.py"
+}
+autostart_get() { asb test -f "$AUTOSTART" && asb grep -qx "$1" "$AUTOSTART" && echo on || echo off; }
+
+cmd_new() {
+  local name=${1:-}; [ -n "$name" ] || { usage; exit 1; }; shift
+  local input="" output="" offline=0 label firstboot
+  local -a extra=()
+  local repo="" cpus="" ram=4 disk=60 autostart="" clone=1
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --input) input=${2:?}; shift 2;; --output) output=${2:?}; shift 2;;
+      --offline) offline=1; shift;;
+      --repo) repo=${2:?}; shift 2;;  --cpus) cpus=${2:?}; shift 2;;
+      --ram) ram=${2:?}; shift 2;;    --disk) disk=${2:?}; shift 2;;
+      --autostart) autostart=${2:?}; shift 2;;  --no-clone) clone=0; shift;;
+      *) die "unknown option $1";;
+    esac
+  done
+  valid_name "$name"
+  if [[ -n $input || -n $output || $offline == 1 ]]; then
+    [[ -n $input && -n $output ]] || die "offline jobs require both --input and --output"
+    [[ -z $repo && ${autostart:-no} == no ]] || die "local jobs cannot clone or autostart"
+    clone=0; autostart=no; offline=1
+  fi
+  [ $clone = 0 ] || { [ -n "$repo" ] || die "--repo URL required (or --no-clone)"; repo_dir "$repo" >/dev/null; }
+  local maxc=$(( $(nproc) - 2 ))
+  if (( maxc < 1 )); then maxc=1; fi
+  if [[ -z $cpus ]]; then cpus=$((maxc < 4 ? maxc : 4)); fi
+  [[ $cpus =~ ^[0-9]+$ ]] && [ "$cpus" -ge 1 ] && [ "$cpus" -le $maxc ] || die "--cpus must be 1..$maxc"
+  [[ $ram  =~ ^[0-9]+$ ]] && [ "$ram"  -ge 1 ] && [ "$ram"  -le 16 ]    || die "--ram must be 1..16 (GiB)"
+  [[ $disk =~ ^[0-9]+$ ]] && [ "$disk" -ge 20 ] && [ "$disk" -le 500 ]  || die "--disk must be 20..500 (GiB)"
+  [ -z "$autostart" ] || [[ $autostart =~ ^(yes|no)$ ]] || die "--autostart yes|no"
+
+  exists "$name" && die "sandbox $name already exists"
+  asb test -f "$AUTOSTART" || die "missing autostart list. Unlock /data and run sudo bash host/setup-folders.sh"
+  asb test -e "/home/sandbox/.microsandbox/sandboxes/$name" && die "storage for $name already exists"
+  if [[ -f $CURRENT ]]; then
+    TEMPLATE=$(<"$CURRENT")
+    [[ $TEMPLATE =~ ^tmpl-ubuntu-dev(-v[0-9]+)?$ ]] || die "invalid template group in $CURRENT"
+  fi
+  msb snapshot list "$TEMPLATE" >/dev/null 2>&1 || die "template $TEMPLATE missing (bin/build-template.sh)"
+  guard
+  firstboot=$(<"$GUEST/firstboot.sh")
+  [[ -n $firstboot ]] || die "empty firstboot script"
+  local avail; avail=$(awk '/MemAvailable/ {print int($2/1048576)}' /proc/meminfo)
+  [ "$ram" -le "$avail" ] || log "WARNING: ${ram} GiB requested, ~${avail} GiB available on host"
+
+  if (( offline )); then
+    label=$(folder_policy prepare "$input" "$output")
+    extra=(--net-conf "$OFFLINE_CONFIG" --label "$label")
+    autostart_set "$name" off
+  elif [[ -f $DNS ]]; then
+    extra=(--dns-nameserver "$(<"$DNS")")
+  fi
+  log "creating $name from $TEMPLATE: ${cpus} vCPU, ${ram} GiB RAM, ${disk} GiB disk"
+  msb create --quiet --from-snapshot "$TEMPLATE" --name "$name" --cpus "$cpus" --memory "${ram}G" \
+      --root-disk "${disk}G" --hostname "$name" --shell /bin/bash --workdir /home/agent "${extra[@]}"
+  # Pass the script and name separately. No shared staging file on either side.
+  msb exec "$name" --no-stdin -- /bin/bash -p -c "$firstboot" firstboot "$name" >&2
+  install_wrappers "$name"
+
+  if (( offline )); then
+    folder_policy attach "$name" "$input" "$output"
+    cmd_info "$name"
+    return
+  fi
+
+  if [ -z "$autostart" ]; then
+    if [ -t 0 ]; then read -r -p "Start $name automatically after host unlock? [y/N] " a
+      [[ $a =~ ^[yY] ]] && autostart=yes || autostart=no
+    else autostart=no; fi
+  fi
+  if [ "$autostart" = yes ]; then
+    autostart_set "$name" on
+  else
+    autostart_set "$name" off
+  fi
+  log "autostart: $(autostart_get "$name")"
+
+  if [ $clone = 1 ]; then cmd_clone "$name" "$repo" || log "repo not cloned yet - finish with: agentbox clone $name $repo"; fi
+  cmd_info "$name"
+}
+
+install_wrappers() {
+  local script
+  script=$(<"$GUEST/agent-wrappers.sh")
+  msb exec "$1" --no-stdin -- /bin/bash -p -c "$script"
+}
+
+cmd_install_antigravity() {
+  local name=$1 installer
+  need "$name"
+  project_only "$name" install-antigravity
+  guard
+  # Never run the downloaded CLI as root. The root step installs wrappers.
+  installer=$(<"$GUEST/install-antigravity.sh")
+  msb exec "$name" --no-stdin -- runuser -u agent -- bash -c "$installer"
+  install_wrappers "$name"
+  msb exec "$name" --no-stdin -- runuser -u agent -- /usr/local/bin/agy --version
+}
+
+pin_github() {
+  # shellcheck disable=SC2016 # guest script, key passed as argv
+  as_agent "$1" bash -ec '
+    mkdir -p -m700 ~/.ssh
+    touch ~/.ssh/known_hosts
+    grep -Fxq -- "$1" ~/.ssh/known_hosts || echo "$1" >> ~/.ssh/known_hosts
+  ' bash "$GITHUB_HOST_KEY"
+}
+
+cmd_clone() {
+  local name=$1 repo=${2%/} dir
+  dir=$(repo_dir "$2") || return 1
+  need "$name"; project_only "$name" clone
+  guard || return 1
+  local dest="/home/agent/$dir"
+  if as_agent "$name" test -d "$dest/.git"; then log "~agent/$dir already exists"; return 0; fi
+
+  if [[ $repo == git@github.com:* || $repo == ssh://git@github.com/* || $repo == ssh://git@github.com:22/* ]]; then
+    pin_github "$name" || return 1
+  fi
+  log "trying anonymous clone of $repo"
+  if as_agent "$name" env GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND="ssh -o BatchMode=yes" git clone -q -- "$repo" "$dest" 2>/dev/null; then
+    log "cloned into ~agent/$dir"; return 0
+  fi
+
+  # Private repo: a deploy key generated INSIDE the sandbox (private key never leaves it),
+  # scoped to this one repository on GitHub.
+  local sshurl=$repo
+  if [[ $repo =~ ^https://github\.com/([^/]+)/([^/]+)$ ]]; then
+    sshurl="git@github.com:${BASH_REMATCH[1]}/${BASH_REMATCH[2]%.git}.git"
+    pin_github "$name" || return 1
+  fi
+  [[ $sshurl =~ ^(git@|ssh://) ]] || die "anonymous clone failed and the URL is not SSH-capable; log in to the sandbox and authenticate manually"
+  local key=/home/agent/.ssh/id_ed25519_deploy
+  as_agent "$name" mkdir -p -m700 /home/agent/.ssh || return 1
+  if ! as_agent "$name" test -f "$key"; then
+    as_agent "$name" ssh-keygen -q -t ed25519 -N '' -C "deploy:$name@${SSH_HOST}-sandbox" -f "$key" || return 1
+  fi
+  cat >&2 <<T
+
+  ---- ACTION NEEDED: authorise this sandbox for the repository ----
+  The repository is private (anonymous clone failed). A deploy key was generated inside
+  sandbox '$name'; its private half never leaves the sandbox. Add this PUBLIC key as a
+  Deploy key on the repo (repo > Settings > Deploy keys > Add deploy key). Tick
+  "Allow write access" only if agents should push.
+
+T
+  as_agent "$name" cat "$key.pub" >&2 || return 1
+  [[ $sshurl =~ github\.com:([^/]+)/(.+)\.git$ ]] && echo "  https://github.com/${BASH_REMATCH[1]}/${BASH_REMATCH[2]}/settings/keys/new" >&2
+  echo >&2
+  [ -t 0 ] || return 1
+  read -r -p "  Press Enter once the deploy key is added (Ctrl-C to stop; rerun: agentbox clone $name $repo) "
+  local sshcmd="ssh -i $key -o IdentitiesOnly=yes"
+  as_agent "$name" env GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND="$sshcmd -o BatchMode=yes" git clone -q -- "$sshurl" "$dest" ||
+    die "clone still failing - check the deploy key, then: agentbox clone $name $repo"
+  as_agent "$name" git -C "$dest" config core.sshCommand "$sshcmd" || return 1
+  log "cloned into ~agent/$dir"
+}
+
+cmd_info() {
+  local name=$1; need "$name"
+  local kind; kind=$(job_kind "$name")
+  if [[ $kind == local ]]; then
+    echo "=== sandbox: $name"
+    folder_policy info "$name"
+    return
+  fi
+  local st
+  st=$(msb inspect "$name" --format json | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["status"].lower())')
+  cat <<I
+
+=== sandbox: $name   (state: $st, autostart: $(autostart_get "$name"))
+
+1) Client ~/.ssh/config (once, covers every sandbox):
+     Host ${SSH_HOST}-sandbox
+       HostName $SSH_HOST
+       User sandbox
+       IdentityFile ~/.ssh/sandboxes
+       IdentitiesOnly yes
+     Host *.sbx
+       User agent
+       IdentityFile ~/.ssh/sandboxes
+       IdentitiesOnly yes
+       ProxyCommand ssh -q ${SSH_HOST}-sandbox serve %h
+       UserKnownHostsFile ~/.ssh/known_hosts_sbx
+       ServerAliveInterval 30
+
+   Then:   ssh $name.sbx
+
+2) Orca (client): Settings > SSH > Add Target > pick "$name.sbx" from your SSH config
+   (or Host: $name.sbx, User: agent) > Test > Save. Orca installs its own managed server in
+   ~agent inside the sandbox on first connect.
+
+3) Log the agents in (interactive; browser on your client):
+     ssh $name.sbx        then    claude     (follow the /login prompts, paste the code back)
+                                  codex      (Sign in with ChatGPT, or the device-code option)
+                                  agy login --no-browser   (open the Google URL and paste the code)
+   Older projects: run agentbox install-antigravity $name on the host to add agy.
+   Sign in separately inside each project. Keep credentials out of the template.
+   Tip: run long agent sessions inside tmux so they survive disconnects.
+
+Note: GitHub transfers committed code only. Live agent sessions, uncommitted or ignored files
+and secrets (.env, tokens) do not move with 'git clone'. Commit and push what you need, and
+re-create secrets in the sandbox deliberately.
+I
+}
+
+cmd_list() {
+  msb ls
+  local names
+  names=$(asb cat "$AUTOSTART" | tr '\n' ' ') || die "cannot read autostart list. Run sudo bash host/setup-folders.sh"
+  echo; echo "autostart: $names"
+}
+
+cmd_delete() {
+  local name=$1 a; need "$name"
+  echo "This permanently deletes sandbox '$name' and its disk (uncommitted work, agent logins)."
+  read -r -p "Type the name ($name) to confirm: " a; [ "$a" = "$name" ] || die "aborted"
+  msb stop "$name" >/dev/null 2>&1 || true
+  msb rm "$name"
+  autostart_set "$name" off
+  log "deleted $name. If you added a deploy key on GitHub, remove it there too."
+}
+
+cmd_backup() {
+  need "$1"
+  project_only "$1" backup
+  exec python3 -I "$BASE/bin/agentbox-backup" "$1" "$2"
+}
+
+cmd_exec() {
+  local user=$1 name=${2:-} kind
+  need "$name"; shift 2
+  kind=$(job_kind "$name")
+  [[ $kind == project ]] || folder_policy check "$name"
+  local -a tty=() prefix=()
+  if [[ $user == run ]]; then
+    prefix=(runuser -u agent --)
+  else
+    prefix=(env PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin)
+  fi
+  if [[ $# == 0 ]]; then
+    if [[ -t 0 ]]; then tty=(-t); fi
+    set -- bash -l
+  fi
+  msb exec "${tty[@]}" "$name" -- "${prefix[@]}" "$@"
+}
+
+case "${1:-}" in
+  new)       shift; cmd_new "$@";;
+  clone)     [ $# = 3 ] || { usage; exit 1; }; cmd_clone "$2" "$3";;
+  list)      cmd_list;;
+  info)      [ $# = 2 ] || { usage; exit 1; }; cmd_info "$2";;
+  start)     [ $# = 2 ] || { usage; exit 1; }; need "${2:-}"; kind=$(job_kind "$2")
+             if [[ $kind == project ]]; then msb start "$2"; else folder_policy start "$2"; fi;;
+  stop)      [ $# = 2 ] || { usage; exit 1; }; need "${2:-}"; msb stop "$2";;
+  autostart) [ $# = 3 ] || { usage; exit 1; }; need "${2:-}"
+             case ${3:-} in
+               on) project_only "$2" autostart;;
+               off) ;;
+               *) usage; exit 1;;
+             esac
+             autostart_set "$2" "$3"; log "autostart $2: $3";;
+  root|run)  cmd_exec "$@";;
+  secure-path) [ $# = 2 ] || { usage; exit 1; }; need "$2"; kind=$(job_kind "$2")
+               [[ $kind == project ]] || folder_policy check "$2"
+               install_wrappers "$2";;
+  install-antigravity) [ $# = 2 ] || { usage; exit 1; }; cmd_install_antigravity "$2";;
+  backup)    [ $# = 3 ] || { usage; exit 1; }; cmd_backup "$2" "$3";;
+  delete)    [ $# = 2 ] || { usage; exit 1; }; cmd_delete "$2";;
+  *) usage; exit 1;;
+esac

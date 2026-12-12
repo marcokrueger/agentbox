@@ -1,0 +1,47 @@
+#!/bin/bash
+# Live host test. Creates and deletes one fresh VM, leaves its synthetic host files.
+set -euo pipefail
+box="$(dirname "$0")/../bin/agentbox"
+mountpoint -q /data
+job=$(sudo mktemp -d /data/jobs/check-XXXXXXXX)
+name="check-$(date +%s)-$$"
+echo "Testing $name. Synthetic data retained in $job."
+sudo chown sandbox:sandbox "$job"
+asb() { sudo -n -u sandbox -H "$@"; }
+asb mkdir -m 700 "$job/input" "$job/output"
+marker=$(cat /proc/sys/kernel/random/uuid)
+printf '%s\n' "$marker" | asb tee "$job/input/sample" "$job/sibling" >/dev/null
+"$box" new "$name" --input "$job/input" --output "$job/output" --offline --autostart no
+verify() {
+  "$box" run "$name" bash -ec '
+    test "$(id -un)" = agent
+    test "$(cat /mnt/input/sample)" = "$1"
+    test ! -e /mnt/sibling
+    test ! -e "$2/sibling"
+    if touch /mnt/input/forbidden 2>/dev/null; then exit 1; fi
+    if truncate -s 5G /mnt/output/oversize 2>/dev/null; then exit 1; fi
+    rm -f /mnt/output/oversize
+    if getent ahosts example.com || nc -zw3 1.1.1.1 443 || nc -zw3 192.168.1.1 80; then
+      echo "unexpected network access" >&2
+      exit 1
+    fi
+  ' bash "$marker" "$job"
+}
+verify
+"$box" run "$name" cp /mnt/input/sample /mnt/output/result
+if asb env SSH_CLIENT='test 1 2' SSH_ORIGINAL_COMMAND="serve $name.sbx" \
+    /usr/local/bin/msb-ssh-gate </dev/null; then exit 1; fi
+if "$box" backup "$name" "$job/backup"; then exit 1; fi
+"$box" stop "$name"
+asb mv "$job/input" "$job/original"
+asb mkdir -m 700 "$job/input"
+if "$box" start "$name"; then echo 'Accepted replacement dataset' >&2; exit 1; fi
+asb rmdir "$job/input"
+asb mv "$job/original" "$job/input"
+"$box" start "$name"
+verify
+"$box" delete "$name" <<< "$name"
+for file in input/sample output/result sibling; do
+  asb grep -Fxq "$marker" "$job/$file"
+done
+echo "PASS local job isolation, restart and deletion. Files remain in $job."

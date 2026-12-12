@@ -1,0 +1,12 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+shellcheck -S warning -s bash bin/agentbox bin/agentbox-menu bin/build-template.sh \
+  guest/*.sh host/*.sh host/msb-ssh-gate sandbox-user/agentbox-autostart \
+  tests/check tests/*.sh tests/validate-*
+shellcheck host/agentbox-guard
+for test in tests/*.sh; do
+  echo "== $test"
+  bash "$test"
+done
+for test in tests/*.py; do python3 -I "$test"; done

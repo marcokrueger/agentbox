@@ -1,0 +1,15 @@
+[Unit]
+Description=Start agentbox sandboxes marked for autostart (started by unlock-data)
+# Sandboxes live on the encrypted /data volume: do nothing unless it is unlocked and mounted.
+ConditionPathIsMountPoint=/data
+ConditionPathIsDirectory=/data/agent-sandbox/msb
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=%h/.local/bin/agentbox-autostart start
+# graceful stop of running sandboxes at shutdown / user-manager stop
+ExecStop=%h/.local/bin/agentbox-autostart stop
+TimeoutStopSec=120
+
+# Intentionally no [Install] section: not started at boot (/data is locked then).

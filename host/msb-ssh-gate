@@ -1,0 +1,20 @@
+#!/bin/bash
+# /usr/local/bin/msb-ssh-gate - the ONLY thing the host user "sandbox" may run over SSH.
+# Client usage (via ProxyCommand):  ssh sandbox@HOST serve NAME   (NAME or NAME.sbx)
+# Anything else is refused. No shell, no forwarding, no TTY (enforced in sshd + authorized_keys).
+set -euo pipefail
+export MSB_BACKEND=local
+cmd=${SSH_ORIGINAL_COMMAND:-}
+if [[ $cmd =~ ^serve\ ([a-z][a-z0-9-]{0,28}[a-z0-9])(\.sbx)?$ ]]; then
+  name=${BASH_REMATCH[1]}
+  [[ $name != tmpl-* ]] || { echo "Template access denied" >&2; exit 1; }
+  sudo -n /usr/local/lib/agentbox-guard
+  kind=$(/home/sandbox/.microsandbox/bin/msb inspect "$name" --format json | /usr/local/lib/agentbox-folders kind)
+  [[ $kind == project ]] || { echo "Laptop access disabled for local jobs" >&2; exit 1; }
+  client=${SSH_CLIENT:-unknown}
+  logger -t msb-ssh-gate "serve $name from ${client%% *}"
+  exec /home/sandbox/.microsandbox/bin/msb ssh serve "$name" --stdio --no-inactivity-timeout
+fi
+if [[ $cmd == list ]]; then exec /home/sandbox/.microsandbox/bin/msb ls; fi
+echo "msb-ssh-gate: only 'serve NAME' or 'list' are allowed" >&2
+exit 1

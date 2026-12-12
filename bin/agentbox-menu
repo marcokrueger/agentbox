@@ -1,0 +1,35 @@
+#!/bin/bash
+set -u
+box="$(dirname "$0")/agentbox"
+while true; do
+  "$box" list || exit 1
+  echo 'new  local  info  start  stop  autostart  backup  delete  refresh  quit'
+  read -rp 'Action (e.g. info or info myproject) > ' action name arg || exit 0
+  case $action in
+    '') continue ;;
+    quit|q|refresh)
+      if [[ -n $name ]]; then echo "$action takes no arguments" >&2; continue; fi
+      [[ $action == refresh ]] && continue
+      exit 0 ;;
+    new|backup|autostart) ;;
+    local|info|start|stop|delete)
+      if [[ -n $arg ]]; then echo "Usage: $action NAME" >&2; continue; fi ;;
+    *) echo "Unknown action: $action" >&2; continue ;;
+  esac
+  if [[ -z $name ]]; then read -rp 'Sandbox name > ' name || exit 0; fi
+  [[ -n $name ]] || continue
+  case $action in
+    local) read -rp 'Input directory (/data/jobs/JOB/input) > ' input || exit 0
+           read -rp 'Empty output directory (/data/jobs/JOB/output) > ' output || exit 0
+           echo 'Offline, manual start, no laptop SSH. Output limited to 4 GiB.'
+           "$box" new "$name" --input "$input" --output "$output" --offline ;;
+    new) [[ -n $arg ]] || read -rp 'Repository URL > ' arg || exit 0
+         "$box" new "$name" --repo "$arg" ;;
+    backup) [[ -n $arg ]] || read -rp 'Backup directory (absolute path) > ' arg || exit 0
+            if [[ $arg != /* ]]; then echo 'Use an absolute directory path.' >&2; continue; fi
+            "$box" backup "$name" "$arg" ;;
+    autostart) [[ -n $arg ]] || read -rp 'on or off > ' arg || exit 0
+               "$box" autostart "$name" "$arg" ;;
+    *) "$box" "$action" "$name" ;;
+  esac
+done

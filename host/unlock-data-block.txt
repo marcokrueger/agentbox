@@ -1,0 +1,12 @@
+# agent sandboxes (microsandbox) live on /data; start the ones in /data/agent-sandbox/autostart
+# through the "sandbox" user's systemd manager, only if the host egress guard is active.
+if id sandbox >/dev/null 2>&1 && [[ -d $MNT/agent-sandbox/msb ]]; then
+    if ! /usr/local/lib/agentbox-guard; then
+        fail+=("sandboxes: sandbox guard inactive or missing - sandboxes NOT started")
+    elif /usr/bin/systemctl --user -M sandbox@ start agentbox-autostart.service; then
+        ok+=("sandboxes: autostart service active")
+    else
+        fail+=("sandboxes: agentbox-autostart failed (journalctl _UID=$(id -u sandbox) -n 30)")
+    fi
+fi
+

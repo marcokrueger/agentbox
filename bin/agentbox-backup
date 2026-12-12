@@ -1,0 +1,163 @@
+#!/usr/bin/python3 -I
+"""Back up a project as the operator user. Called after agentbox checks the sandbox type."""
+import errno
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import signal
+import subprocess
+import sys
+import tempfile
+from datetime import datetime
+
+ASB = ["sudo", "-n", "-u", "sandbox", "-H"]
+HOME = "/home/sandbox/.microsandbox"
+MSB = [*ASB, "env", "MSB_BACKEND=local", f"{HOME}/bin/msb"]
+GUARD = ["sudo", "-n", "/usr/local/lib/agentbox-guard"]
+
+
+def run(*args, capture=False, stdout=subprocess.DEVNULL):
+    return subprocess.run(args, check=True, text=True,
+                          stdout=subprocess.PIPE if capture else stdout).stdout
+
+
+def inspect(name):
+    record = json.loads(run(*MSB, "inspect", name, "--format", "json", capture=True))
+    if record["name"] != name or record["status"] not in ("Running", "Stopped"):
+        raise ValueError("expected a running or stopped sandbox with the exact name")
+    if not isinstance(record["created_at"], str) or not record["created_at"] or not isinstance(record["config"], dict):
+        raise ValueError("missing sandbox identity or configuration")
+    for config in (record["config"], record["active_config"]):
+        if config is None:
+            continue
+        if (not isinstance(config, dict) or config["mounts"] != []
+                or not isinstance(config["labels"], dict) or "agentbox-local" in config["labels"]):
+            raise ValueError("backup unavailable for local jobs or unverified configurations")
+    return record
+
+
+def group_exists(group):
+    return subprocess.run([*MSB, "snapshot", "inspect", group], stdout=subprocess.DEVNULL,
+                          stderr=subprocess.DEVNULL).returncode == 0
+
+
+def capture(name, record, stamp, stage):
+    # A name may be reused after deletion. Bind the group to this incarnation
+    # and also have msb check the source binding on every checkpoint.
+    identity = hashlib.sha256(record["created_at"].encode()).hexdigest()[:16]
+    group = f"backup-{name}-{identity}"
+    snapshot = [*MSB, "snapshot"]
+    if group_exists(group):
+        run(*snapshot, "checkpoint", "--sandbox", name, "--name", stamp, "--integrity", group)
+    else:
+        run(*snapshot, "create", "--sandbox", name, "--name", stamp, "--integrity",
+            "--label", "role=backup", group)
+    run(*snapshot, "export", group, "--checkpoint", stamp, "--with-parents", "--output", stage)
+
+
+def publish_file(src, dst):
+    try:
+        os.link(src, dst)
+    except OSError as error:
+        if error.errno not in (errno.EPERM, errno.ENOTSUP, errno.EOPNOTSUPP):
+            raise
+        # Filesystems without hard links (e.g. exFAT, some SMB/FUSE mounts).
+        if dst.exists() or dst.is_symlink():
+            raise FileExistsError(f"destination already exists: {dst}") from error
+        os.replace(src, dst)
+
+
+def publish(stage, destination, filename):
+    # Both files are private from the first byte. Publish with no-clobber
+    # hard links on the destination filesystem, never through an existing link.
+    with tempfile.TemporaryDirectory(dir=destination, prefix=".agentbox-") as work:
+        archive = Path(work) / filename
+        checksum = Path(work) / (filename + ".sha256")
+        with archive.open("xb") as out:
+            os.fchmod(out.fileno(), 0o600)
+            run(*ASB, "cat", stage, stdout=out)
+        with archive.open("rb") as src:
+            digest = hashlib.file_digest(src, "sha256").hexdigest()
+        with checksum.open("x") as out:
+            os.fchmod(out.fileno(), 0o600)
+            out.write(f"{digest}  {filename}\n")
+        publish_file(archive, destination / filename)
+        try:
+            publish_file(checksum, destination / checksum.name)
+        except BaseException:
+            (destination / filename).unlink(missing_ok=True)
+            raise
+
+
+def backup(name, destination):
+    if not re.fullmatch(r"[a-z][a-z0-9-]{0,28}[a-z0-9]", name) or name.startswith("tmpl-"):
+        raise ValueError("invalid project name")
+    os.umask(0o077)
+    destination.mkdir(parents=True, exist_ok=True)
+    locks = Path.home() / ".cache/agentbox"
+    locks.mkdir(parents=True, exist_ok=True)
+    with (locks / f"backup-{name}.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        record = inspect(name)
+        restart = record["status"] == "Running"
+        if restart:
+            run(*GUARD)
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+        filename = f"{name}-{stamp}.msb"
+        folder = run(*ASB, "mktemp", "-d", f"{HOME}/backup.XXXXXXXXXX", capture=True).strip()
+        if not re.fullmatch(re.escape(HOME) + r"/backup\.[a-zA-Z0-9]{10}", folder):
+            raise ValueError("unexpected staging directory")
+        stage = f"{folder}/backup.msb"
+        primary = None
+        try:
+            if restart:
+                run(*MSB, "stop", name)
+            capture(name, record, stamp, stage)
+            publish(stage, destination, filename)
+            print(f"agentbox: private backup {destination / filename}", file=sys.stderr)
+        except BaseException as error:
+            primary = error
+            raise
+        finally:
+            # Even a failed copy or interrupted export must restore prior state.
+            # Never let a secondary cleanup failure hide the primary error.
+            for sig in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
+                signal.signal(sig, signal.SIG_IGN)
+            cleanup_errors = []
+            try:
+                run(*ASB, "rm", "-rf", "--", folder)
+            except (OSError, ValueError, subprocess.SubprocessError) as error:
+                cleanup_errors.append(error)
+            if restart:
+                try:
+                    current = inspect(name)
+                    if current["created_at"] != record["created_at"]:
+                        raise ValueError("sandbox changed during backup, refusing restart")
+                    if current["status"] == "Stopped":
+                        run(*GUARD)
+                        run(*MSB, "start", name)
+                except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
+                    cleanup_errors.append(error)
+            if cleanup_errors:
+                if primary is None:
+                    raise cleanup_errors[0]
+                for error in cleanup_errors:
+                    print(f"agentbox: cleanup after backup failure also failed: {error}", file=sys.stderr)
+
+
+def interrupt(signum, frame):
+    raise InterruptedError(f"received signal {signum}")
+
+
+if __name__ == "__main__":
+    for sig in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
+        signal.signal(sig, interrupt)
+    if len(sys.argv) != 3:
+        sys.exit("Usage: agentbox backup NAME DIR")
+    try:
+        backup(sys.argv[1], Path(sys.argv[2]))
+    except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError) as error:
+        sys.exit(f"agentbox: backup failed: {error}")

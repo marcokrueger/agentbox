@@ -1,0 +1,42 @@
+#!/bin/bash
+# Run as sandbox through agentbox-autostart.service after /data is unlocked.
+set -uo pipefail
+export MSB_BACKEND=local
+LIST=/data/agent-sandbox/msb/autostart; MSB=$HOME/.microsandbox/bin/msb
+action=${1:-start}
+[[ $action == start || $action == stop ]] || exit 2
+[[ -f $LIST && -r $LIST ]] || { echo "Cannot read $LIST" >&2; exit 1; }
+failed=0
+# Keep the list separate from stdin of msb and its subprocesses.
+while IFS= read -r n <&3 || [[ -n $n ]]; do
+  [[ -n $n ]] || continue
+  if [[ ! $n =~ ^[a-z][a-z0-9-]{0,28}[a-z0-9]$ || $n == tmpl-* ]]; then
+    echo "Invalid autostart entry: $n" >&2
+    failed=1
+    continue
+  fi
+  if [[ $action == start ]]; then
+    sudo -n /usr/local/lib/agentbox-guard || exit 1
+    if ! state=$("$MSB" inspect "$n" --format json | /usr/local/lib/agentbox-folders project-state "$n"); then
+      echo "Cannot autostart local or unverified sandbox $n" >&2
+      failed=1
+      continue
+    fi
+    if [[ $state == Running ]]; then echo "already running $n"; continue; fi
+    [[ $state == Stopped ]] || { echo "Cannot start $n in state $state" >&2; failed=1; continue; }
+  else
+    if state=$("$MSB" inspect "$n" --format json 2>/dev/null |
+        python3 -I -c 'import json,sys; print(json.load(sys.stdin).get("status",""))' 2>/dev/null) &&
+        [[ $state == Stopped ]]; then
+      echo "already stopped $n"
+      continue
+    fi
+  fi
+  if "$MSB" "$action" "$n"; then
+    echo "$action succeeded for $n"
+  else
+    echo "FAILED to $action $n" >&2
+    failed=1
+  fi
+done 3< "$LIST" || exit 1
+exit "$failed"
