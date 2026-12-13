@@ -1,0 +1,14 @@
+[Unit]
+Description=Start the Agentbox user service after /data mounts
+Requires=sandbox-guard.service user@SANDBOX_UID.service
+After=data.mount sandbox-guard.service user@SANDBOX_UID.service
+ConditionPathIsMountPoint=/data
+ConditionPathExists=/data/agent-sandbox/msb/autostart
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/lib/agentbox-guard
+ExecStart=/usr/bin/systemctl --user -M sandbox@ start agentbox-autostart.service
+
+[Install]
+WantedBy=data.mount

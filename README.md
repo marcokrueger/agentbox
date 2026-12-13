@@ -39,6 +39,7 @@ flowchart LR
 | microsandbox runtime | v0.8.5, `/data/agent-sandbox/msb/{bin/msb,lib/libkrunfw.so.5.6.1}` |
 | Sandboxes (disks, host keys) | `/data/agent-sandbox/msb/sandboxes/NAME/` |
 | Host user | `sandbox`, groups `sandbox,kvm`, lingering enabled, locked password, sudo limited to the guard check |
+| Installation record | `/var/lib/agentbox/installation.json`, root-only operator, account, storage and file ownership record |
 | Operator sudo rule | `/etc/sudoers.d/` rule allowing the operator user to run commands as `sandbox` |
 | Guard check | `/etc/sudoers.d/agentbox-guard` allowing only the zero-argument `/usr/local/lib/agentbox-guard` check as root |
 | Egress guard | `/etc/agent-sandbox/sandbox-guard.nft`, `sandbox-guard.service` (table `inet sandbox_guard`) |
@@ -48,9 +49,36 @@ flowchart LR
 
 Tip: `alias agentbox=~/agent-sandbox/bin/agentbox` in `~/.bashrc`.
 
+## New host setup
+
+Use an x86-64 Linux host with KVM, systemd, nftables, sudo, Python 3.11+ and a dedicated
+`/data` mount. Run all stages from the checkout as the same sudo-capable operator.
+
+1. Run `sudo bash host/setup-stage1.sh` to create the dedicated account and install the guard.
+   Setup refuses to adopt an existing `sandbox` user or home automatically.
+2. Install microsandbox 0.8.5 under `/home/sandbox/.microsandbox` as `sandbox`.
+   Stage 3 verifies the pinned runtime and firmware hashes before using them.
+3. Mount `/data`, close remote clients, stop all VMs and keep the runtime idle throughout
+   `sudo bash host/setup-stage3-data.sh`. Allow space for a full copy including disks,
+   snapshots, database and SSH keys. The script compares file contents and metadata, switches
+   the home link, checks the VM inventory and removes the unchanged original. Add
+   `--keep-source` to retain the original in a private directory under `/home/sandbox`.
+   **That copy can contain credentials outside the encrypted mount.**
+4. Run `sudo bash host/setup-folders.sh`, then build a template with `./bin/build-template.sh v3`.
+   For remote access, follow [Client SSH setup](#client-ssh-setup-once).
+
 ## Upgrading an existing host
 
-Run on the host with `/data` mounted. The setup script installs or upgrades the guard check,
+Use a checkout tracking the current `main` history with `/data` mounted. If the checkout
+predates a history reset, start from a fresh clone in a separate directory.
+
+**Once per legacy installation**, if there is no `/var/lib/agentbox/installation.json`,
+use `sudo bash host/setup-folders.sh --register-existing` in place of the setup command below.
+Only register a host where the account, home and `/data/agent-sandbox` are dedicated to Agentbox.
+Registration checks the old configuration and authorizes rollback to delete those resources.
+There is no need to rerun storage migration or rebuild existing VMs.
+
+The setup script installs or upgrades the guard check,
 SSH gate, autostart helper and user unit, folder policy and `unlock-data` hook. It preserves SSH
 keys, backs up the hook before changing it, and migrates a legacy `/data/agent-sandbox/autostart`
 file into the private `msb` directory (refusing to overwrite a conflicting list).
@@ -114,7 +142,12 @@ The default is up to 4 vCPUs (reserving two host CPUs, with at least 1 vCPU allo
 On the host, `host/setup-stage2.sh /path/to/key.pub` expects a single bare public key, strips blank
 lines and comments, verifies the operator user remains permitted in effective `AllowUsers` and all
 `sandbox` SSH restrictions are active, and restores the previous drop-in if validation fails.
-Rerunning stage 2 replaces the authorized client key; routine upgrades only need `host/setup-folders.sh`.
+Run `sudo bash host/setup-stage2.sh /path/to/key.pub` to replace **both** the host and
+microsandbox authorization lists with this one client key. Rerun it once to clear any older keys
+left by previous rotations. Routine folder upgrades preserve the lists. To disable new client
+connections run `sudo bash host/setup-stage2.sh --revoke`. If storage is locked, revocation
+clears the host list and reports a failure. Mount `/data` and repeat to clear the inner list.
+Neither operation disconnects established sessions.
 
 ```bash
 ssh-keygen -t ecdsa -b 384 -f ~/.ssh/sandboxes     # dedicated key; pass its .pub to setup-stage2.sh
@@ -249,7 +282,9 @@ Stage 3 and `host/setup-folders.sh` install `~sandbox/.local/bin/agentbox-autost
 `~sandbox/.config/systemd/user/agentbox-autostart.service` without enabling boot-time startup.
 Once `/data` is mounted and `/usr/local/lib/agentbox-guard` passes, the unlock hook (or a manual
 `systemctl --user -M sandbox@ start agentbox-autostart.service`) starts the project names in
-`/data/agent-sandbox/msb/autostart`.
+`/data/agent-sandbox/msb/autostart`. If `/usr/local/sbin/unlock-data` is absent, setup enables
+`agentbox-after-mount.service` for systemd-managed starts of `data.mount`. For manual mounts,
+use the manual start command below. Setup refuses to overwrite an unrecognized unlock script.
 Running projects are skipped; a failed guard check aborts immediately; an invalid entry or failed
 start marks the service failed after attempting remaining entries.
 
@@ -259,8 +294,8 @@ fix the issue, and retry:
 sudo systemctl --user -M sandbox@ start agentbox-autostart.service
 ```
 
-Agentbox checks both `sandbox-guard.service` and the live nftables table (output hook, `sandbox`
-UID jump, blocked CIDR set, IPv4/IPv6 drop rules) before VM creation, starts, exec, copies and
+Agentbox checks both `sandbox-guard.service` and the live nftables JSON (output hook, `sandbox`
+UID jump, blocked CIDR set, DNS exceptions, rule order and IPv4/IPv6 drops) before VM creation, starts, exec, copies and
 SSH access. If a firewall reload clears the table, run:
 ```bash
 sudo systemctl restart sandbox-guard.service
@@ -325,7 +360,8 @@ Archives include parent template layers (~3 GB self-contained) and **contain age
 deploy keys—store them as secrets.** Requires Python 3.11+ and a private destination directory.
 Both archive and checksum are created at mode `0600` before any bytes are written, concurrent
 backups of the same VM are prevented via `flock`, and failures clean up staging and restore the
-prior running state when safe.
+prior running state when safe. The filesystem must enforce private file permissions and support
+hard links or Linux `renameat2(RENAME_NOREPLACE)`. Publication refuses to overwrite existing files.
 
 Keep the `.sha256` file alongside the archive when moving it. To restore from the backup directory:
 
@@ -365,8 +401,9 @@ Build steps:
    manifest (primary key `31DD DE24 DDFA B679 F42D 7BD2 BAA9 29FF 1A7E CACE`) and binary SHA-256
    before installation or execution.
 3. Stages **Codex CLI** with `--ignore-scripts` using a SHA-512-pinned npm verifier, checks npm
-   registry signatures, SLSA v1 provenance (OpenAI repo + release tag + digests) and exact lockfile
-   entries before promoting the audited tree.
+   registry signatures, SLSA v1 provenance (OpenAI repo + release tag + digests) and lockfile
+   entries for the installed CLI and Linux x64 package. Other platforms may appear in the lockfile.
+   Extra installed packages fail verification.
 4. Installs **Antigravity CLI** as `agent` in `~/.local/bin/agy` after verifying the pinned
    archive's SHA-512 before extraction.
 5. Cleans caches, histories, credentials and SSH material, empties `/etc/machine-id`, installs and
@@ -374,6 +411,8 @@ Build steps:
    read-only `.msb` + `.sha256` copy, and atomically updates `current`.
 
 Template names (`tmpl-*`) are reserved and refused as project names.
+The builder reserves two host CPUs when possible and uses one to four vCPUs. On failure it
+attempts to remove its build VM and staging files. Check any snapshot already created before retrying.
 
 ## Security model
 
@@ -414,12 +453,11 @@ the host.
 sudo bash ~/agent-sandbox/host/rollback.sh   # prompts for DELETE
 ```
 
-Removes user `sandbox` and its home (plus lingering), the operator sudoers rule,
-`/etc/sudoers.d/agentbox-guard`, `/usr/local/lib/agentbox-guard`, `/usr/local/lib/agentbox-folders`,
-`sandbox-guard.service` and its nftables table, `/etc/agent-sandbox`, the `sshd` drop-in and
-`msb-ssh-gate` (reloading `sshd`), `/data/agent-sandbox` (if `/data` is mounted; warns if unmounted),
-and atomically removes the Agentbox block from `/usr/local/sbin/unlock-data` (if present). Local job datasets
-under `/data/jobs` are left intact.
+Run as the registered operator. Rollback checks the installation record, account and home identity,
+registered files and storage before deletion. If storage was registered, mount `/data` first.
+Confirmation deletes the dedicated account and home, registered VM storage **including templates
+and credentials**, sudo rules, guard, managed SSH configuration and autostart integration.
+Rollback preserves `/data/jobs`, operator-provided `public-dns` and unrelated configuration files.
 
 Stopping `sandbox-guard.service` blocks new starts and access while deliberately keeping the live
 nftables table loaded for already-running VMs; disabling it prevents loading at next boot.
@@ -432,6 +470,9 @@ nftables table loaded for already-running VMs; disabling it prevents loading at 
   ```
   Runs ShellCheck plus all isolated shell and Python regression suites (`tests/*.sh`, `tests/*.py`;
   requires `shellcheck`, `jq`, `ssh-keygen`, `util-linux`, and Python 3.11+).
+- **Real installer validation** with network access runs via `./tests/validate-installers`
+  as an unprivileged user in a provisioned Linux x64 guest. It uses a disposable home and
+  verifies all three agents before running their version commands.
 - **Live host validation** (on a configured host with `/data` mounted):
   - `./tests/validate-agentbox --restore` — tests creation, clone, root-safe wrappers, restart,
     private backup and restore (keeps the test VMs and archive for inspection; delete both VMs

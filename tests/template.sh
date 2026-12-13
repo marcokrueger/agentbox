@@ -31,7 +31,8 @@ sudo() {
     *) return 1 ;;
   esac
 }
-export -f sudo
+nproc() { echo 2; }
+export -f sudo nproc
 build() { bash "$tmp/bin/build-template.sh" "$@"; }
 echo tmpl-ubuntu-dev > "$tmp/templates/current"
 echo 1.1.1.1 > "$tmp/dns"
@@ -39,6 +40,9 @@ touch "$tmp/bad"
 if build v2; then exit 1; fi
 [[ $(cat "$tmp/templates/current") == tmpl-ubuntu-dev ]]
 [[ ! -e $tmp/templates/tmpl-ubuntu-dev-v2.msb ]]
+grep -qx 'rm tmpl-build-v2' "$tmp/calls"
+grep -q -- '--cpus 1 ' "$tmp/calls"
+grep -q 'tmpl-build-v2:/tmp/verify-codex.py' "$tmp/calls"
 rm "$tmp/bad"
 touch "$tmp/copy-fail"
 if build v2; then exit 1; fi

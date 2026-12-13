@@ -1,0 +1,12 @@
+#!/bin/bash
+# Real releases, network required. Run unprivileged on a provisioned Linux x64 guest.
+set -euo pipefail
+[[ $EUID != 0 ]] || { echo "Run as an unprivileged guest user" >&2; exit 1; }
+cd "$(dirname "$0")/.."
+home=$(mktemp -d "$HOME/.agentbox-install.XXXXXXXX")
+trap 'rm -rf -- "$home"' EXIT
+env -i HOME="$home" USER="$(id -un)" PATH=/usr/local/bin:/usr/bin:/bin bash guest/install-agents.sh
+for cli in claude codex agy; do
+  test -x "$home/.local/bin/$cli"
+done
+echo "PASS verified guest installers"

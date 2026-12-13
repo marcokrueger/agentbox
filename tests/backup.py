@@ -139,6 +139,16 @@ class BackupTest(unittest.TestCase):
         subprocess.run(["sha256sum", "-c", next(self.dest.glob("*.sha256")).name],
                        cwd=self.dest, check=True)
 
+    def test_fallback_refuses_collision(self):
+        src, dst = self.root / "source", self.root / "existing"
+        src.write_text("backup")
+        dst.write_text("unrelated")
+        with patch.object(os, "link", side_effect=OSError(errno.EOPNOTSUPP, "no hardlinks")):
+            with self.assertRaises(FileExistsError):
+                module["publish_file"](src, dst)
+        self.assertEqual(dst.read_text(), "unrelated")
+        self.assertEqual(src.read_text(), "backup")
+
     def test_concurrent_same_name(self):
         lock = self.root / ".cache/agentbox/backup-demo.lock"
         lock.parent.mkdir(parents=True)

@@ -1,5 +1,6 @@
 #!/usr/bin/python3 -I
 """Back up a project as the operator user. Called after agentbox checks the sandbox type."""
+import ctypes
 import errno
 import fcntl
 import hashlib
@@ -64,10 +65,22 @@ def publish_file(src, dst):
     except OSError as error:
         if error.errno not in (errno.EPERM, errno.ENOTSUP, errno.EOPNOTSUPP):
             raise
-        # Filesystems without hard links (e.g. exFAT, some SMB/FUSE mounts).
-        if dst.exists() or dst.is_symlink():
-            raise FileExistsError(f"destination already exists: {dst}") from error
-        os.replace(src, dst)
+        # Linux can atomically refuse an existing destination even without
+        # hard links. Fail closed if libc or the filesystem lacks this flag.
+        rename = getattr(ctypes.CDLL(None, use_errno=True), "renameat2", None)
+        if rename is None:
+            raise OSError(errno.ENOTSUP, "no exclusive rename support", dst) from error
+        rename.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+        at_fdcwd, noreplace = -100, 1
+        if rename(at_fdcwd, os.fsencode(src), at_fdcwd, os.fsencode(dst), noreplace):
+            code = ctypes.get_errno()
+            raise OSError(code, os.strerror(code), dst) from error
+
+
+def make_private(out):
+    os.fchmod(out.fileno(), 0o600)
+    if os.fstat(out.fileno()).st_mode & 0o777 != 0o600:
+        raise PermissionError("backup destination does not enforce private file permissions")
 
 
 def publish(stage, destination, filename):
@@ -77,18 +90,24 @@ def publish(stage, destination, filename):
         archive = Path(work) / filename
         checksum = Path(work) / (filename + ".sha256")
         with archive.open("xb") as out:
-            os.fchmod(out.fileno(), 0o600)
+            make_private(out)
             run(*ASB, "cat", stage, stdout=out)
         with archive.open("rb") as src:
             digest = hashlib.file_digest(src, "sha256").hexdigest()
         with checksum.open("x") as out:
-            os.fchmod(out.fileno(), 0o600)
+            make_private(out)
             out.write(f"{digest}  {filename}\n")
-        publish_file(archive, destination / filename)
+        original = archive.stat()
+        published = destination / filename
+        publish_file(archive, published)
         try:
             publish_file(checksum, destination / checksum.name)
         except BaseException:
-            (destination / filename).unlink(missing_ok=True)
+            try:
+                if os.path.samestat(original, published.lstat()):
+                    published.unlink()
+            except FileNotFoundError:
+                pass
             raise
 
 

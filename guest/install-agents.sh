@@ -44,36 +44,7 @@ cd codex-install
 echo '{"private":true}' > package.json
 node "$verifier" install --ignore-scripts --install-strategy=nested --no-fund --no-audit --save-exact "@openai/codex@$version"
 node "$verifier" audit signatures --include-attestations --json > audit.json
-python3 -I - "$version" <<'PY'
-import base64, json, sys
-version = sys.argv[1]
-with open("package-lock.json") as f:
-    packages = json.load(f)["packages"]
-with open("audit.json") as f:
-    audit = json.load(f)
-expected = {version, version + "-linux-x64"}
-verified = set()
-for pkg in audit["verified"]:
-    if pkg["name"] != "@openai/codex" or pkg["version"] not in expected:
-        sys.exit("Unexpected Codex dependency")
-    installed = packages[pkg["location"]]
-    for attestation in pkg["attestationBundles"]:
-        if attestation["predicateType"] != "https://slsa.dev/provenance/v1":
-            continue
-        envelope = attestation["bundle"]["dsseEnvelope"]
-        statement = json.loads(base64.b64decode(envelope["payload"]))
-        workflow = statement["predicate"]["buildDefinition"]["externalParameters"]["workflow"]
-        subject, = statement["subject"]
-        integrity = "sha512-" + base64.b64encode(bytes.fromhex(subject["digest"]["sha512"])).decode()
-        if (workflow["repository"] == "https://github.com/openai/codex"
-                and workflow["ref"] == "refs/tags/rust-v" + version
-                and installed["version"] == pkg["version"] and installed["integrity"] == integrity):
-            verified.add(pkg["version"])
-if (audit["invalid"] or audit["missing"] or verified != expected
-        or set(packages) != {""} | {pkg["location"] for pkg in audit["verified"]}):
-    sys.exit("Codex registry signature or release provenance check failed")
-print("Codex CLI and Linux x64 package verified")
-PY
+python3 -I "$scripts/verify-codex.py" "$version"
 # Promote the exact audited tree, with no second registry resolution.
 npm config set prefix "$prefix"
 mkdir -p "$prefix/lib/node_modules/@openai"

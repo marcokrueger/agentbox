@@ -1,32 +1,96 @@
-#!/bin/sh
-# Root-owned, no arguments. The only root operation permitted to sandbox.
-set -eu
-[ "$#" -eq 0 ] || exit 1
-/usr/bin/systemctl is-active -q sandbox-guard.service || {
-    echo 'agentbox: sandbox-guard.service is inactive' >&2
-    exit 1
-}
-# A table flush can leave the table and sets present with empty chains.
-# Require the output hook, UID jump and both drop rules. Ignore packet counts.
-uid=$(/usr/bin/id -u sandbox)
-rules=$(/usr/sbin/nft -s list table inet sandbox_guard)
-# Private DNS names must stay inaccessible after a strict ruleset is installed.
-if [ -f /etc/agent-sandbox/public-dns ]; then
-    case "$rules" in
-        *"127.0.0.53 "*"dport 53 accept"*)
-            echo 'agentbox: reload sandbox-guard with the public DNS policy' >&2
-            exit 1 ;;
-    esac
-fi
-for net in 0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 \
-           172.16.0.0/12 192.0.0.0/24 192.0.2.0/24 192.168.0.0/16 198.18.0.0/15 \
-           198.51.100.0/24 203.0.113.0/24 224.0.0.0/4 240.0.0.0/4; do
-    case "$rules" in
-        *[[:space:]]"$net"[[:space:],]*) ;;
-        *) echo "agentbox: missing blocked range $net" >&2; exit 1 ;;
-    esac
-done
-case "$rules" in
-    *"hook output"*"meta skuid $uid jump sandbox_egress"*"ip daddr @blocked4 counter drop"*"meta nfproto ipv6 counter drop"*) ;;
-    *) echo 'agentbox: live sandbox_guard rules missing' >&2; exit 1 ;;
-esac
+#!/usr/bin/python3 -I
+"""Root-owned, no-argument check of the live nftables policy."""
+import json
+from pathlib import Path
+import pwd
+import subprocess
+import sys
+
+BLOCKED = set("""
+0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16
+172.16.0.0/12 192.0.0.0/24 192.0.2.0/24 192.168.0.0/16 198.18.0.0/15
+198.51.100.0/24 203.0.113.0/24 224.0.0.0/4 240.0.0.0/4
+""".split())
+
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def match(left, right):
+    return {"match": {"op": "==", "left": left, "right": right}}
+
+
+def payload(protocol, field):
+    return {"payload": {"protocol": protocol, "field": field}}
+
+
+def validate(document, uid, public_dns):
+    # Check each chain in evaluation order. Reject unknown objects and rules.
+    table = False
+    chains = {}
+    blocked = None
+    rules = {"output": [], "sandbox_egress": []}
+    for item in document["nftables"]:
+        (kind, obj), = item.items()
+        if kind == "metainfo":
+            continue
+        require(obj["family"] == "inet", "unexpected table family")
+        if kind == "table":
+            require(not table and obj["name"] == "sandbox_guard" and not obj.get("flags"),
+                    "missing, duplicate or inactive table")
+            table = True
+            continue
+        require(obj["table"] == "sandbox_guard", "wrong table")
+        if kind == "chain":
+            name = obj["name"]
+            require(name in rules and name not in chains, "unexpected chain")
+            chains[name] = obj
+        elif kind == "set":
+            require(blocked is None and obj["name"] == "blocked4" and obj["type"] == "ipv4_addr"
+                    and obj["flags"] == ["interval"], "unexpected set")
+            blocked = {f"{p['addr']}/{p['len']}" for p in (entry["prefix"] for entry in obj["elem"])}
+        elif kind == "rule":
+            rules[obj["chain"]].append(obj["expr"])
+        else:
+            raise ValueError(f"unexpected nft object {kind}")
+
+    require(table and blocked == BLOCKED, "missing table or incorrect blocked IPv4 ranges")
+    output = chains["output"]
+    require(output["type"] == "filter" and output["hook"] == "output" and output["prio"] == 0
+            and output["policy"] == "accept" and "hook" not in chains["sandbox_egress"],
+            "unexpected output hook or policy")
+    require(rules["output"] == [[match({"meta": {"key": "skuid"}}, uid),
+                                 {"jump": {"target": "sandbox_egress"}}]], "wrong sandbox UID or jump")
+
+    dest = payload("ip", "daddr")
+    deny = match(dest, "@blocked4")
+    expected = []
+    if not public_dns:
+        for proto in ("udp", "tcp"):
+            expected.append([match(dest, "127.0.0.53"), match(payload(proto, "dport"), 53),
+                             {"accept": None}])
+    expected.extend([
+        [deny, {"limit": {"rate": 10, "burst": 5, "per": "minute"}},
+         {"log": {"prefix": "sandbox_guard v4 drop: ", "level": "info"}}],
+        [deny, {"counter": None}, {"drop": None}],
+        [match({"meta": {"key": "nfproto"}}, 10), {"counter": None}, {"drop": None}],
+    ])
+    require(rules["sandbox_egress"] == expected, "unexpected egress rules or rule order")
+
+
+def main():
+    require(len(sys.argv) == 1, "guard takes no arguments")
+    subprocess.run(["/usr/bin/systemctl", "is-active", "-q", "sandbox-guard.service"], check=True)
+    data = subprocess.check_output(["/usr/sbin/nft", "-j", "-s", "-n", "list", "table",
+                                    "inet", "sandbox_guard"])
+    validate(json.loads(data), pwd.getpwnam("sandbox").pw_uid,
+             Path("/etc/agent-sandbox/public-dns").is_file())
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, subprocess.SubprocessError) as error:
+        sys.exit(f"agentbox: guard check failed: {error}")

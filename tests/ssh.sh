@@ -39,7 +39,7 @@ grep -q 'serve team-1 from 100.64.0.2$' "$tmp/log"
 
 # Redirect every installation destination, leave the forced command literal.
 sed -e 's/$(id -u)/0/' -e "s|/etc/ssh/sshd_config.d|$tmp/config|" \
-    -e "s|cd /home/sandbox|cd $tmp/home|" -e "s|^install .*agentbox-folders$|:|" \
+    -e 's|^python3 -I .*installation.py.*|:|' -e "s|^install .*agentbox-folders$|:|" \
     -e "s|^install .*msb-ssh-gate$|:|" host/setup-stage2.sh > "$tmp/host/setup"
 conf=$tmp/config/20-agent-sandbox.conf
 auth=$tmp/home/.ssh/authorized_keys
@@ -60,12 +60,8 @@ id() { [[ $1 == -u && $2 == operator ]] && echo 1000 || return 1; }
 systemctl() { [[ $* == 'reload ssh' ]] && touch "$tmp/reload"; }
 runuser() { [[ $1 == -u && $2 == sandbox && $3 == -- ]] || return 1; shift 3; "$@"; }
 export -f sshd id systemctl runuser
-cat > "$tmp/home/.microsandbox/bin/msb" <<'STUB'
-#!/bin/bash
-[[ $MSB_BACKEND == local && $1 == ssh && $2 == authorize && $3 == --file ]] || exit 1
-cp "$4" "$tmp/inner"
-STUB
-chmod +x "$tmp/home/.microsandbox/bin/msb"
+sed "s|/home/sandbox|$tmp/home|" host/ssh-keys.py > "$tmp/host/ssh-keys.py"
+inner=$tmp/home/.microsandbox/ssh/authorized_keys
 setup() { AGENTBOX_OPERATOR=operator bash "$tmp/host/setup" "$tmp/$1"; }
 for badop in '' root sandbox 'bad user' missing; do
   if AGENTBOX_OPERATOR="$badop" SUDO_USER="" bash "$tmp/host/setup" "$tmp/padded" 2>/dev/null; then exit 1; fi
@@ -83,7 +79,15 @@ for issue in bad deny unrestricted; do
 done
 setup padded
 key=$(awk '{print $1, $2}' "$tmp/key.pub")
-[[ $(cat "$tmp/inner") == "$key" && -e $tmp/reload ]]
+[[ $(cat "$inner") == "$key" && -e $tmp/reload ]]
 [[ $(wc -l < "$auth") == 1 && $(stat -c %a "$auth") == 600 ]]
 grep -Fxq "restrict,command=\"/usr/local/bin/msb-ssh-gate\" $key" "$auth"
+ssh-keygen -q -t ecdsa -b 384 -N '' -f "$tmp/new"
+setup new.pub
+new=$(awk '{print $1, $2}' "$tmp/new.pub")
+[[ $(cat "$inner") == "$new" && $(stat -c %a "$inner") == 600 ]]
+grep -Fxq "restrict,command=\"/usr/local/bin/msb-ssh-gate\" $new" "$auth"
+if grep -Fq "$key" "$auth" "$inner"; then exit 1; fi
+AGENTBOX_OPERATOR=operator bash "$tmp/host/setup" --revoke
+[[ ! -s $inner && ! -s $auth ]]
 echo PASS

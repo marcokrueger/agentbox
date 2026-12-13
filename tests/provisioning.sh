@@ -89,19 +89,17 @@ ok=()
 source "$tmp/simulate"
 [[ ${#fail[@]} == 1 && ${fail[0]} == *'_UID=1234 '* && ${#ok[@]} == 0 ]]
 
-# Rollback removes the hook atomically and restores clean bash syntax.
-sed -e 's|\[ "$(id -u)" = 0 \]|true|' \
-    -e "s|^SRC=.*|SRC=$PWD/host|" \
-    -e "s|^U=/usr/local/sbin/unlock-data|U=$tmp/unlock-data|" \
-    -e 's|rm -rf /data/agent-sandbox|:|' \
-    -e 's|rm -f .*/etc/sudoers.*|:|' \
-    -e 's|rm -f /etc/systemd/.*|:|' \
-    -e 's|rm -f /usr/local/lib/agentbox-folders|:|' \
-    -e 's|if \[ -f /etc/ssh/.*|if false; then|' \
-    -e 's|systemctl disable.*|:|' -e 's|nft delete.*|:|' -e 's|loginctl .*|:|' \
-    -e 's|pkill .*|:|' -e 's|userdel .*|:|' -e 's|mountpoint -q /data|false|' \
-    host/rollback.sh > "$tmp/host/rollback"
-bash "$tmp/host/rollback" <<< DELETE >/dev/null 2>&1
+# Exercise the exact hook removal used by rollback without running userdel.
+bash "$tmp/host/hook" remove
 if grep -q 'agent sandboxes (microsandbox)' "$tmp/unlock-data"; then exit 1; fi
 grep -Fxq 'echo; for m in "${ok[@]}"; do echo "$m"; done' "$tmp/unlock-data"
+rm "$tmp/unlock-data"
+cp host/agentbox-after-mount.service "$tmp/host/"
+sed -e 's/^  python3 -I installation.py boot.*/  :/' \
+  -e "s|/etc/systemd/system/|$tmp/|" "$tmp/host/hook" > "$tmp/host/no-hook"
+systemctl() { [[ $* == daemon-reload || $* == 'enable agentbox-after-mount.service' ]]; }
+export -f id systemctl
+bash "$tmp/host/no-hook"
+grep -q 'user@1234.service' "$tmp/agentbox-after-mount.service"
+grep -q 'WantedBy=data.mount' "$tmp/agentbox-after-mount.service"
 echo PASS

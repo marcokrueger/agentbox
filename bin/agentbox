@@ -230,7 +230,7 @@ cmd_clone() {
   local key=/home/agent/.ssh/id_ed25519_deploy
   as_agent "$name" mkdir -p -m700 /home/agent/.ssh || return 1
   if ! as_agent "$name" test -f "$key"; then
-    as_agent "$name" ssh-keygen -q -t ed25519 -N '' -C "deploy:$name@${SSH_HOST}-sandbox" -f "$key" || return 1
+    as_agent "$name" ssh-keygen -q -t ed25519 -N '' -C "agentbox-deploy" -f "$key" || return 1
   fi
   cat >&2 <<T
 

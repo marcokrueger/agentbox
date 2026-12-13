@@ -16,9 +16,17 @@ msb() {
   case $1 in create|exec|cp) sudo -n /usr/local/lib/agentbox-guard || return 1;; esac
   sudo -n -u sandbox -H env MSB_BACKEND=local /home/sandbox/.microsandbox/bin/msb "$@"
 }
+created=0
 cleanup() {
+  local result=$?
+  trap - EXIT
+  if (( created )); then
+    msb stop "$B" >/dev/null 2>&1 || true
+    msb rm "$B" >/dev/null || echo "Check failed build VM $B manually" >&2
+  fi
   rm -rf -- "$work"
-  if [[ -n ${staging:-} ]]; then sudo -n -u sandbox rm -rf -- "$staging"; fi
+  if [[ -n ${staging:-} ]]; then sudo -n -u sandbox rm -rf -- "$staging" || result=1; fi
+  exit "$result"
 }
 put() {
   sudo -n -u sandbox tee "$stage-$1" < "$G/$1" >/dev/null
@@ -40,9 +48,12 @@ trap cleanup EXIT
 staging=$(sudo -n -u sandbox mktemp -d /home/sandbox/.microsandbox/build.XXXXXXXX)
 stage=$staging/$B
 echo "== create build sandbox"
-msb create --quiet --name "$B" --cpus 4 --memory 4G --root-disk 20G --hostname "$B" --pull always "${network[@]}" ubuntu:26.04
-for f in provision-root.sh install-agents.sh install-antigravity.sh generalize.sh; do put "$f"; done
-msb exec "$B" -- chmod 644 /tmp/install-agents.sh /tmp/install-antigravity.sh
+cpus=$(( $(nproc) - 2 ))
+if (( cpus < 1 )); then cpus=1; elif (( cpus > 4 )); then cpus=4; fi
+msb create --quiet --name "$B" --cpus "$cpus" --memory 4G --root-disk 20G --hostname "$B" --pull always "${network[@]}" ubuntu:26.04
+created=1
+for f in provision-root.sh install-agents.sh verify-codex.py install-antigravity.sh generalize.sh; do put "$f"; done
+msb exec "$B" -- chmod 644 /tmp/verify-codex.py /tmp/install-agents.sh /tmp/install-antigravity.sh
 echo "== provision (root)";   msb exec "$B" -- bash /tmp/provision-root.sh "$GROUP"
 echo "== agents (agent)";    msb exec "$B" -- runuser -u agent -- bash -lc 'cd ~ && bash /tmp/install-agents.sh'
 echo "== checks"
@@ -66,6 +77,7 @@ echo "== snapshot (immutable, with integrity record)"
 msb snapshot create --sandbox "$B" --name "$V" --integrity --label role=template --label base=ubuntu-26.04 "$GROUP"
 msb snapshot verify "$GROUP"
 msb rm "$B"
+created=0
 echo "== export protected copy to $TEMPLATES"
 msb snapshot export "$GROUP" --output "$stage.msb" >/dev/null
 # The archive belongs to the operator user. Only sandbox can read the stage.

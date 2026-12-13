@@ -35,7 +35,7 @@ case "$1" in
       *) exit 2 ;;
     esac ;;
   exec)
-    if [[ $* == *'test -d '* || $* == *'git clone -q -- https://'* ]]; then exit 1; fi ;;
+    if [[ $* == *'test -d '* || $* == *'test -f '* || $* == *'git clone -q -- https://'* ]]; then exit 1; fi ;;
   *) exit 2 ;;
 esac
 STUB
@@ -46,6 +46,7 @@ agentbox backup demo "$tmp/archives"
 (cd "$tmp/archives" && sha256sum -c ./*.sha256)
 if compgen -G "$tmp/msb/backup.*" >/dev/null; then exit 1; fi
 printf '\n' | script -qec 'agentbox clone demo https://github.com/org/private/' /dev/null > "$tmp/tty"
+grep -q 'ssh-keygen .* -C agentbox-deploy -f ' "$tmp/calls"
 grep -q 'git clone -q -- git@github.com:org/private.git /home/agent/private$' "$tmp/calls"
 grep -q 'git -C /home/agent/private config core.sshCommand' "$tmp/calls"
 script -qec 'agentbox run demo' /dev/null </dev/null

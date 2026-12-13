@@ -15,10 +15,7 @@ OPERATOR=${AGENTBOX_OPERATOR:-${SUDO_USER:-}}
 SRC=$(cd "$(dirname "$0")" && pwd)
 
 # 1+2 user
-if ! id sandbox >/dev/null 2>&1; then
-  useradd --create-home --shell /bin/bash --comment "microsandbox coding agents" --user-group sandbox
-  passwd -l sandbox >/dev/null
-fi
+python3 -I "$SRC/installation.py" init "$OPERATOR"
 usermod -aG kvm sandbox
 chmod 750 /home/sandbox
 loginctl enable-linger sandbox
@@ -28,7 +25,8 @@ rule=$(mktemp /etc/sudoers.d/.agentbox-sandbox.XXXXXXXX)
 trap 'rm -f -- "$rule"' EXIT
 printf '%s ALL=(sandbox) NOPASSWD: ALL\n' "$OPERATOR" > "$rule"
 chmod 440 "$rule"
-visudo -cf "$rule" >/dev/null && mv -T "$rule" /etc/sudoers.d/agentbox-sandbox
+visudo -cf "$rule" >/dev/null
+mv -T "$rule" /etc/sudoers.d/agentbox-sandbox
 
 AGENTBOX_OPERATOR="$OPERATOR" bash "$SRC/install-guard-check.sh"
 
@@ -39,5 +37,6 @@ systemctl daemon-reload
 systemctl enable sandbox-guard.service
 systemctl restart sandbox-guard.service
 
-echo "--- result"; id sandbox; nft list table inet sandbox_guard >/dev/null && echo "sandbox_guard loaded"; nft list tables
+/usr/local/lib/agentbox-guard
+echo "--- result"; id sandbox; echo "sandbox_guard verified"; nft list tables
 echo "Stage 1 done."

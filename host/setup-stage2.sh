@@ -7,21 +7,31 @@ OPERATOR=${AGENTBOX_OPERATOR:-${SUDO_USER:-}}
 [[ $OPERATOR =~ ^[a-z_][a-z0-9_-]{0,31}$ && $OPERATOR != root && $OPERATOR != sandbox ]] &&
   id -u "$OPERATOR" >/dev/null 2>&1 ||
   { echo "Run with sudo as the operator user or set AGENTBOX_OPERATOR=USER" >&2; exit 1; }
-KEY=${1:?usage: setup-stage2.sh CLIENT_KEY.pub}
+[[ $# == 1 ]] || { echo "Usage: setup-stage2.sh KEY.pub | --revoke" >&2; exit 1; }
+KEY=$1
 SRC=$(cd "$(dirname "$0")" && pwd)
+python3 -I "$SRC/installation.py" ssh "$OPERATOR"
+if [[ $KEY == --revoke ]]; then
+  runuser -u sandbox -- python3 -I - --revoke < "$SRC/ssh-keys.py"
+  echo "Revoked both SSH key lists. Existing sessions remain open."
+  exit 0
+fi
 # Accept exactly one bare public key. Discard blank lines and comments
 # before constructing the single restricted authorized_keys record.
 key=$(awk 'NF { n++; print $1, $2 } END { if (n != 1) exit 1 }' "$KEY") &&
+  [[ $key =~ ^(ssh-ed25519|ecdsa-sha2-nistp(256|384|521)|ssh-rsa)\  ]] &&
   ssh-keygen -lf - <<< "$key" >/dev/null ||
   { echo "Expected one bare SSH public key: $KEY" >&2; exit 1; }
 
 conf=/etc/ssh/sshd_config.d/20-agent-sandbox.conf
 work=$(mktemp -d "$(dirname "$conf")/.agentbox.XXXXXXXX")
 restore=0
+reloaded=0
 cleanup() {
   if (( restore )); then
     if [[ -e $work/previous ]]; then mv -fT "$work/previous" "$conf"
     else rm -f -- "$conf"; fi
+    if (( reloaded )); then sshd -t && systemctl reload ssh; fi
     echo "Restored previous SSH configuration" >&2
   fi
   rm -rf -- "$work"
@@ -48,20 +58,8 @@ done
 
 install -D -m 755 -o root -g root "$SRC/agentbox-folders" /usr/local/lib/agentbox-folders
 install -m 755 -o root -g root "$SRC/msb-ssh-gate" /usr/local/bin/msb-ssh-gate
-# Never write as root through sandbox-controlled home directory paths.
-runuser -u sandbox -- bash -es -- "$key" <<'SANDBOX'
-  umask 077
-  cd /home/sandbox
-  mkdir -p .ssh
-  chmod 700 .ssh
-  pub=$(mktemp .ssh/.public.XXXXXXXX)
-  auth=$pub.auth
-  trap 'rm -f -- "$pub" "$auth"' EXIT
-  printf "%s\n" "$1" > "$pub"
-  env MSB_BACKEND=local .microsandbox/bin/msb ssh authorize --file "$pub" </dev/null
-  printf 'restrict,command="/usr/local/bin/msb-ssh-gate" %s\n' "$1" > "$auth"
-  mv -fT "$auth" .ssh/authorized_keys
-SANDBOX
 systemctl reload ssh
+reloaded=1
+runuser -u sandbox -- python3 -I - "$key" < "$SRC/ssh-keys.py"
 restore=0
-echo "Stage 2 done. sshd reloaded (existing sessions untouched)."
+echo "Stage 2 done. Both SSH key lists replaced (existing sessions untouched)."
