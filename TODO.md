@@ -1,5 +1,22 @@
 # Agentbox backlog
 
+## Live host validation — completed December 2026
+
+See the [verified results](README.md#verified-on-a-live-host) and
+[startup diagnostics](README.md#check-what-started-a-vm).
+
+- [x] Create a project from template v3, clone a repository and verify persistence
+  after restart. Run Claude Code, Codex and Antigravity as `agent` and confirm
+  their wrappers refuse root execution.
+- [x] Run `./tests/validate-agentbox --restore`. Verify the archive checksum and
+  confirm the restored VM contains the unique test file, repository and working CLIs.
+- [x] Remove the test snapshot groups in [dependency order](README.md#restore-test-cleanup)
+  and verify complete template integrity.
+- [x] Reboot the host, unlock `/data` and verify the live firewall guard. Confirm
+  in the journal that the autostart service started only the listed project.
+- [x] Confirm that Orca reconnecting over SSH starts a stopped project on demand
+  with autostart off.
+
 ## Local folders for large or confidential jobs
 
 Run a job on files already on the host without cloning a repository, uploading

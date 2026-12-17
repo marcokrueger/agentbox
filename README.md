@@ -176,8 +176,13 @@ Host *.sbx
 `ssh myproj.sbx` logs into the VM as `agent`. The outer hop allows only `serve NAME` or `list`
 (`ssh sandbox-host list`), with no shell, TTY or port forwarding on the host.
 
-**Remote editors (e.g. Orca):** add `myproj.sbx` (User `agent`) as an SSH target. The template
-includes `git`, `build-essential` and `python3`; no editor server is pre-installed in the image.
+**Orca can start a stopped project VM.** Add `myproj.sbx` as an SSH target with user `agent`.
+Once `/data` is mounted and the guard passes, connecting or reconnecting in Orca starts the
+VM on demand, even with `agentbox autostart myproj off`. A regular `ssh myproj.sbx` connection
+does the same. See [Reboot and autostart](#reboot-and-autostart).
+
+The template includes `git`, `build-essential` and `python3`. Remote editors install their
+own server inside the VM as needed.
 
 ### Log the agents in (inside the sandbox)
 
@@ -275,8 +280,37 @@ and `agentbox start NAME` to resume a stopped job.
 
 ## Reboot and autostart
 
-Because `~sandbox/.microsandbox` points to `/data/agent-sandbox/msb`, sandboxes cannot start until
-`/data` is mounted (for example, after unlocking an encrypted `/data` volume with `unlock-data`).
+VM disks live on `/data`. After a reboot, mount the volume first (for example, with
+`sudo unlock-data`). Both startup paths require the live firewall guard to pass.
+
+| What triggers startup | Project with autostart on | Project with autostart off |
+|---|---|---|
+| Autostart service runs after unlock | Starts the VM | Skips the VM |
+| Orca or SSH connects to a stopped VM | Starts the VM | Starts the VM |
+
+The [SSH gate](host/msb-ssh-gate) runs `msb ssh serve`, which starts a stopped project
+on demand. To keep a project stopped, turn off autostart and disconnect clients that
+automatically reconnect before running `agentbox stop NAME`. Offline local jobs use
+neither startup path. Start them manually with `agentbox start NAME`.
+
+### Check what started a VM
+
+On the host, compare the autostart list with the current boot's journal.
+
+```bash
+./bin/agentbox list
+sudo /usr/local/lib/agentbox-guard && echo "Firewall OK"
+sudo journalctl -b --utc --no-pager \
+  _SYSTEMD_USER_UNIT=agentbox-autostart.service \
+  + SYSLOG_IDENTIFIER=msb-ssh-gate
+```
+
+`start succeeded for NAME` confirms the service started that VM. A `serve NAME` line
+records an SSH request and also appears for running VMs. To verify on-demand startup,
+leave Orca disconnected until `agentbox list` shows the project stopped, connect once,
+then check that it is running.
+
+### How the host starts projects
 
 Stage 3 and `host/setup-folders.sh` install `~sandbox/.local/bin/agentbox-autostart` and
 `~sandbox/.config/systemd/user/agentbox-autostart.service` without enabling boot-time startup.
@@ -474,11 +508,33 @@ nftables table loaded for already-running VMs; disabling it prevents loading at 
   as an unprivileged user in a provisioned Linux x64 guest. It uses a disposable home and
   verifies all three agents before running their version commands.
 - **Live host validation** (on a configured host with `/data` mounted):
-  - `./tests/validate-agentbox --restore` — tests creation, clone, root-safe wrappers, restart,
-    private backup and restore (keeps the test VMs and archive for inspection; delete both VMs
-    before removing the `backup-*` and `restored-*` snapshot groups, then verify the template).
+  - `./tests/validate-agentbox --restore` tests creation, clone, root-safe wrappers, restart,
+    private backup and restore. It leaves two stopped VMs, snapshot groups and a backup archive
+    for inspection. Follow the [cleanup steps](#restore-test-cleanup) after a successful run.
   - `./tests/validate-folders` — tests offline local-folder isolation, quota accounting, refusals
     and cleanup using synthetic data.
+
+### Verified on a live host
+
+| Date | What passed with microsandbox 0.8.5 |
+|---|---|
+| 2026-12-12 | An offline job enforced read-only input, the output quota and network isolation. It refused SSH and backup, rejected a replaced directory on restart and preserved host files after VM deletion. |
+| 2026-12-13 | A project created from template v3 cloned a repository and survived restart. Claude Code, Codex and Antigravity ran as `agent`. Their wrappers refused root execution. |
+| 2026-12-13 | The backup passed SHA-256 verification. A separate VM restored from the archive contained the unique test file and repository, and all three CLIs ran. Template v3 passed full integrity verification after cleanup. |
+| 2026-12-17 | After reboot and volume unlock, the guard passed and the service started the one listed project. A second project with autostart off booted when Orca reconnected over SSH. |
+
+### Restore test cleanup
+
+1. Use `agentbox delete NAME` for each of the two test VMs printed by the test. Keep the
+   archive until template verification succeeds.
+2. As `sandbox` with `MSB_BACKEND=local`, run `msb snapshot rm --all GROUP` for the
+   **backup group first**, then for the **restored group**. Use only the exact
+   `backup-check-…` and `restored-check-…` names from this run. The imported group includes
+   the parent layer, so removing it first can trigger a dependency error.
+3. Run `msb snapshot verify TEMPLATE` as the same user for the template named at creation.
+   Check for `Verification: verified` and `Coverage: complete` before deleting the test
+   archive and its checksum. If a dependency check fails, keep the archive and inspect the
+   groups before continuing.
 
 ## Related projects and alternatives
 
